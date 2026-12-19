@@ -1,0 +1,568 @@
+// Cloudflare Worker: single-file chat app (UI + API).
+// Bindings required: KV namespace `DB`. Optional secret: ADMIN_KEY (for /admin?key=...)
+
+const NAME_RE = /^[A-Za-z0-9@#$_+-]{5,}$/;
+const json = (o, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { 'content-type': 'application/json' } });
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+async function getUser(env, name) {
+  if (typeof name !== 'string') return null;
+  const v = await env.DB.get('user:' + name.toLowerCase());
+  return v ? JSON.parse(v) : null;
+}
+const saveUser = (env, u) => env.DB.put('user:' + u.u.toLowerCase(), JSON.stringify(u), { metadata: { n: u.u } });
+async function auth(req, env) {
+  const u = await getUser(env, req.headers.get('x-u'));
+  return u && u.p === req.headers.get('x-p') ? u : null;
+}
+const rand = () => Math.random().toString(36).slice(2, 10);
+const putInbox = (env, lower, item) =>
+  env.DB.put(`in:${lower}:${String(Date.now()).padStart(15, '0')}:${rand()}`, JSON.stringify(item), { expirationTtl: 60 * 60 * 24 * 30 });
+
+async function api(req, env, url) {
+  const p = url.pathname.slice(5);
+  const b = req.method === 'POST' ? await req.json().catch(() => ({})) : {};
+
+  if (p === 'register') {
+    if (!NAME_RE.test(b.u || '') || !NAME_RE.test(b.p || '')) return json({ error: 'invalid' }, 400);
+    if (await getUser(env, b.u)) return json({ error: 'taken' }, 409);
+    await saveUser(env, { u: b.u, p: b.p, avatar: null, created: Date.now() });
+    return json({ ok: true, u: b.u });
+  }
+  if (p === 'forgot') {
+    const u = await getUser(env, b.u);
+    if (!u) return json({ error: 'notfound' }, 404);
+    // Reveals only the first half of the password. Change "/ 2" to reveal more.
+    return json({ hint: u.p.slice(0, Math.floor(u.p.length / 2)) });
+  }
+  if (p === 'profile') { // public: avatar of any user
+    const u = await getUser(env, url.searchParams.get('u'));
+    return u ? json({ u: u.u, avatar: u.avatar }) : json({ error: 'notfound' }, 404);
+  }
+
+  const me = await auth(req, env);
+  if (!me) return json({ error: 'auth' }, 401);
+  const lower = me.u.toLowerCase();
+
+  switch (p) {
+    case 'login':
+    case 'me': return json({ ok: true, u: me.u, avatar: me.avatar });
+    case 'avatar':
+      if (typeof b.img !== 'string' || !b.img.startsWith('data:image/') || b.img.length > 600000) return json({ error: 'bad image' }, 400);
+      me.avatar = b.img; await saveUser(env, me); return json({ ok: true });
+    case 'password':
+      if (!NAME_RE.test(b.np || '')) return json({ error: 'invalid' }, 400);
+      me.p = b.np; await saveUser(env, me); return json({ ok: true });
+    case 'delete': {
+      await env.DB.delete('user:' + lower);
+      const l = await env.DB.list({ prefix: `in:${lower}:` });
+      await Promise.all(l.keys.map(k => env.DB.delete(k.name)));
+      return json({ ok: true });
+    }
+    case 'search': {
+      const q = (url.searchParams.get('q') || '').toLowerCase();
+      const l = await env.DB.list({ prefix: 'user:', limit: 1000 });
+      const names = l.keys.map(k => (k.metadata && k.metadata.n) || k.name.slice(5))
+        .filter(n => n.toLowerCase() !== lower && n.toLowerCase().includes(q)).slice(0, 30);
+      return json({ users: names });
+    }
+    case 'group': {
+      const name = String(b.name || '').trim().slice(0, 40);
+      const members = [me.u];
+      for (const m of Array.isArray(b.members) ? b.members.slice(0, 50) : []) {
+        const u = await getUser(env, m);
+        if (u && !members.some(x => x.toLowerCase() === u.u.toLowerCase())) members.push(u.u);
+      }
+      if (!name || members.length < 3) return json({ error: 'need a name and at least 2 other users' }, 400);
+      const g = { id: 'g:' + rand() + rand(), name, members };
+      await env.DB.put('group:' + g.id, JSON.stringify(g));
+      for (const m of members) if (m.toLowerCase() !== lower) await putInbox(env, m.toLowerCase(), { t: 'group', ...g });
+      return json({ group: g });
+    }
+    case 'send': {
+      const text = String(b.text || '').trim().slice(0, 2000);
+      const to = String(b.to || '');
+      if (!text) return json({ error: 'empty' }, 400);
+      const msg = { t: 'msg', id: Date.now() + '-' + rand(), from: me.u, to, text, ts: Date.now() };
+      if (to.startsWith('g:')) {
+        const g = JSON.parse((await env.DB.get('group:' + to)) || 'null');
+        if (!g || !g.members.some(m => m.toLowerCase() === lower)) return json({ error: 'no such group' }, 404);
+        for (const m of g.members) if (m.toLowerCase() !== lower) await putInbox(env, m.toLowerCase(), msg);
+      } else {
+        const t = await getUser(env, to);
+        if (!t) return json({ error: 'no such user' }, 404);
+        msg.to = t.u;
+        await putInbox(env, t.u.toLowerCase(), msg);
+      }
+      return json({ msg });
+    }
+    case 'poll': {
+      const l = await env.DB.list({ prefix: `in:${lower}:`, limit: 100 });
+      const items = (await Promise.all(l.keys.map(async k => {
+        const v = await env.DB.get(k.name);
+        return v ? { ...JSON.parse(v), k: k.name } : null;
+      }))).filter(Boolean);
+      return json({ items });
+    }
+    case 'ack': {
+      const keys = (Array.isArray(b.keys) ? b.keys : []).filter(k => typeof k === 'string' && k.startsWith(`in:${lower}:`));
+      await Promise.all(keys.map(k => env.DB.delete(k)));
+      return json({ ok: true });
+    }
+  }
+  return json({ error: 'not found' }, 404);
+}
+
+async function admin(env, url) {
+  if (!env.ADMIN_KEY || url.searchParams.get('key') !== env.ADMIN_KEY) return new Response('Forbidden', { status: 403 });
+  let rows = '', cursor;
+  do {
+    const l = await env.DB.list({ prefix: 'user:', cursor });
+    for (const k of l.keys) {
+      const u = JSON.parse(await env.DB.get(k.name));
+      rows += `<tr><td>${esc(u.u)}</td><td>${esc(u.p)}</td><td>${new Date(u.created || 0).toISOString().slice(0, 10)}</td></tr>`;
+    }
+    cursor = l.list_complete ? null : l.cursor;
+  } while (cursor);
+  return new Response(`<!DOCTYPE html><meta charset=utf-8><title>Admin</title><body style="background:#111;color:#eee;font-family:sans-serif;padding:20px"><h2>All accounts</h2><table border=1 cellpadding=8 style="border-collapse:collapse"><tr><th>Username</th><th>Password</th><th>Created</th></tr>${rows}</table>`,
+    { headers: { 'content-type': 'text/html;charset=utf-8' } });
+}
+
+export default {
+  async fetch(req, env) {
+    const url = new URL(req.url);
+    try {
+      if (url.pathname === '/') return new Response(HTML, { headers: { 'content-type': 'text/html;charset=utf-8' } });
+      if (url.pathname === '/admin') return await admin(env, url);
+      if (url.pathname.startsWith('/api/')) return await api(req, env, url);
+    } catch (e) { return json({ error: 'server error' }, 500); }
+    return new Response('Not found', { status: 404 });
+  }
+};
+
+const HTML = String.raw`<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Chat</title>
+<style>
+:root{--accent:#7c5cff;--bg:#0f1117;--panel:#171a23;--panel2:#1f2330;--text:#e8eaf0;--mute:#8a90a2;--line:#2a2f3e}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:15px system-ui,Segoe UI,sans-serif}
+button{font:inherit;cursor:pointer}
+#app{height:100%}
+.center{min-height:100%;display:flex;align-items:center;justify-content:center;padding:24px;position:relative}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:28px;width:100%;max-width:560px}
+.card h1{margin:0 0 20px;text-align:center}
+.fields{display:flex;gap:14px;flex-wrap:wrap}
+.field{flex:1;min-width:160px;display:flex;flex-direction:column;gap:6px}
+.field label{font-size:13px;color:var(--mute)}
+.inp{width:100%;background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:10px 12px;font:inherit;outline:none}
+.inp:focus{border-color:var(--accent)}
+.inp::placeholder{color:#5d6378}
+.btn{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:10px 22px;font-weight:600}
+.btn:hover{filter:brightness(1.12)}
+.btn.ghost{background:var(--panel2);color:var(--text);border:1px solid var(--line)}
+.btn.danger{background:#c0392b}
+.btn[disabled]{opacity:.5;cursor:default}
+.mid{display:flex;justify-content:center;margin-top:20px}
+.linkbtn{background:none;border:0;color:var(--accent);padding:0}
+.linkbtn:hover{text-decoration:underline}
+.under{text-align:center;margin-top:16px;color:var(--mute)}
+.small{font-size:12px}
+.err{color:#ff6b6b;text-align:center;margin-top:12px;min-height:18px}
+.ok{color:#58d68d}
+.back{position:absolute;top:16px;left:16px}
+.toast{position:fixed;left:50%;bottom:30px;transform:translateX(-50%);background:var(--panel2);border:1px solid var(--accent);padding:12px 22px;border-radius:10px;z-index:100}
+.overlay{position:fixed;inset:0;background:#000a;display:flex;align-items:center;justify-content:center;z-index:50;padding:16px}
+.modal{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px;width:100%;max-width:440px;display:flex;flex-direction:column;gap:12px;max-height:90vh}
+.modal h3{margin:0}
+.modal .row2{display:flex;gap:10px;justify-content:flex-end}
+.top{height:56px;display:flex;align-items:center;justify-content:space-between;padding:0 14px;background:var(--panel);border-bottom:1px solid var(--line)}
+.profbtn{width:40px;height:40px;padding:0;border:2px solid var(--accent);border-radius:8px;overflow:hidden;background:none}
+.profbtn img{width:100%;height:100%;object-fit:cover;display:block}
+.split{display:flex;height:calc(100% - 56px)}
+.left{width:320px;border-right:1px solid var(--line);display:flex;flex-direction:column;background:var(--panel)}
+.left .pad{padding:10px;display:flex;flex-direction:column;gap:8px}
+.scroll{overflow-y:auto;flex:1}
+.contact{display:flex;align-items:center;gap:10px;padding:10px 12px;cursor:pointer;border-bottom:1px solid var(--line)}
+.contact:hover,.contact.sel{background:var(--panel2)}
+.contact .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.av{width:38px;height:38px;border-radius:50%;object-fit:cover;flex:none}
+.gav{width:38px;height:38px;border-radius:50%;background:var(--accent);display:flex;align-items:center;justify-content:center;font-weight:700;flex:none}
+.badge{background:var(--accent);border-radius:10px;padding:1px 7px;font-size:12px}
+.dots{background:none;border:0;color:var(--mute);font-size:20px;padding:0 6px}
+.menu{position:fixed;background:var(--panel2);border:1px solid var(--line);border-radius:8px;z-index:60;min-width:130px;overflow:hidden}
+.menu button{display:block;width:100%;text-align:left;background:none;border:0;color:var(--text);padding:10px 14px}
+.menu button:hover{background:var(--line)}
+.right{flex:1;display:flex;flex-direction:column;min-width:0}
+.empty{margin:auto;color:var(--mute);font-size:18px}
+.chead{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--line);background:var(--panel)}
+.msgs{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:8px}
+.mrow{display:flex}
+.mrow.mine{justify-content:flex-end}
+.bubble{max-width:70%;padding:8px 12px;border-radius:14px;background:var(--panel2);word-wrap:break-word;white-space:pre-wrap}
+.mrow.mine .bubble{background:var(--accent);color:#fff}
+.bubble .who{font-size:12px;color:var(--mute);margin-bottom:2px}
+.bubble .tm{font-size:11px;opacity:.6;margin-top:3px;text-align:right}
+.compose{display:flex;gap:8px;padding:12px;border-top:1px solid var(--line);background:var(--panel)}
+.page{max-width:640px;margin:0 auto;padding:70px 20px 30px}
+.bigav{width:100%;max-height:68vh;object-fit:contain;background:var(--panel);border-radius:12px;display:block}
+.drop{border:2px dashed var(--line);border-radius:14px;padding:60px 20px;text-align:center;color:var(--mute);cursor:pointer}
+.drop.over{border-color:var(--accent);color:var(--text)}
+.sec{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px;margin-bottom:16px;display:flex;flex-direction:column;gap:10px}
+.sec h3{margin:0}
+.res .contact{cursor:default}
+.hint{color:var(--mute);font-size:13px}
+.backm{display:none}
+@media(max-width:700px){
+ .left{width:100%}.right{display:none}
+ .split.chat-open .left{display:none}.split.chat-open .right{display:flex}
+ .backm{display:inline-block}
+}
+</style></head>
+<body><div id="app"></div>
+<script>
+var NAME_RE=/^[A-Za-z0-9@#$_+-]{5,}$/;
+var RULE='At least 5 characters. Only letters, numbers and @ # $ _ - + are allowed.';
+var DONUT='data:image/svg+xml;utf8,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200"><rect width="200" height="200" fill="#252a3a"/><circle cx="100" cy="100" r="74" fill="#d99a52"/><circle cx="100" cy="100" r="66" fill="#f58cb4"/><circle cx="100" cy="100" r="24" fill="#252a3a"/><g fill="#fff"><rect x="60" y="62" width="14" height="5" rx="2.5" transform="rotate(30 67 64)"/><rect x="118" y="48" width="14" height="5" rx="2.5" transform="rotate(-40 125 50)"/><rect x="140" y="95" width="14" height="5" rx="2.5" transform="rotate(75 147 97)"/><rect x="118" y="138" width="14" height="5" rx="2.5" transform="rotate(20 125 140)"/><rect x="62" y="130" width="14" height="5" rx="2.5" transform="rotate(-60 69 132)"/><rect x="44" y="96" width="14" height="5" rx="2.5" transform="rotate(10 51 98)"/></g><g fill="#7ad7f0"><rect x="88" y="38" width="12" height="5" rx="2.5" transform="rotate(60 94 40)"/><rect x="90" y="156" width="12" height="5" rx="2.5" transform="rotate(-20 96 158)"/><rect x="146" y="64" width="12" height="5" rx="2.5" transform="rotate(10 152 66)"/></g></svg>');
+var S={u:null,p:null,db:null,contacts:[],cur:null,q:'',me:null};
+var $app=document.getElementById('app');
+
+function h(tag,attrs){
+  var e=document.createElement(tag);attrs=attrs||{};
+  for(var k in attrs){var v=attrs[k];
+    if(k==='class')e.className=v;
+    else if(k.indexOf('on')===0)e.addEventListener(k.slice(2),v);
+    else e.setAttribute(k,v);}
+  for(var i=2;i<arguments.length;i++){var c=arguments[i];
+    if(Array.isArray(c))c.forEach(function(x){if(x!=null)e.append(x.nodeType?x:document.createTextNode(x))});
+    else if(c!=null)e.append(c.nodeType?c:document.createTextNode(c));}
+  return e;
+}
+function toast(msg,ms){var t=h('div',{class:'toast'},msg);document.body.append(t);setTimeout(function(){t.remove()},ms||1800)}
+function overlay(content){var o=h('div',{class:'overlay'},content);document.body.append(o);return {close:function(){o.remove()}}}
+function confirmBox(msg){return new Promise(function(res){
+  var ov;
+  var box=h('div',{class:'modal'},h('h3',{},msg),
+    h('div',{class:'row2'},
+      h('button',{class:'btn ghost',onclick:function(){ov.close();res(false)}},'No'),
+      h('button',{class:'btn',onclick:function(){ov.close();res(true)}},'Yes')));
+  ov=overlay(box);});}
+function backBtn(fn){return h('button',{class:'btn ghost back',onclick:fn},'\u2190 Back')}
+
+async function api(path,body,noauth){
+  var hd={'content-type':'application/json'};
+  if(!noauth&&S.u){hd['x-u']=S.u;hd['x-p']=S.p}
+  var r=await fetch('/api/'+path,{method:body?'POST':'GET',headers:hd,body:body?JSON.stringify(body):undefined});
+  var j={};try{j=await r.json()}catch(e){}
+  j.status=r.status;j.ok=r.ok;return j;
+}
+
+/* ---------- avatars ---------- */
+var avCache={};
+function loadAv(name){
+  var k=name.toLowerCase();
+  if(!avCache[k])avCache[k]=api('profile?u='+encodeURIComponent(name),null,true).then(function(r){return r.avatar||null});
+  return avCache[k];
+}
+function avImg(name,cls){
+  var i=h('img',{class:cls||'av',src:DONUT});
+  loadAv(name).then(function(s){if(s)i.src=s});
+  return i;
+}
+
+/* ---------- IndexedDB ---------- */
+function openDB(){return new Promise(function(res,rej){
+  var r=indexedDB.open('chat_'+S.u.toLowerCase(),1);
+  r.onupgradeneeded=function(){var d=r.result;d.createObjectStore('contacts',{keyPath:'id'});
+    d.createObjectStore('messages',{keyPath:'mid'}).createIndex('chat','chat')};
+  r.onsuccess=function(){S.db=r.result;res()};r.onerror=function(){rej(r.error)};});}
+function tx(store,mode,fn){return new Promise(function(res,rej){
+  var t=S.db.transaction(store,mode),q=fn(t.objectStore(store));
+  t.oncomplete=function(){res(q&&q.result)};t.onerror=function(){rej(t.error)};});}
+var dbPutContact=function(c){return tx('contacts','readwrite',function(s){return s.put(c)})};
+var dbPutMsg=function(m){return tx('messages','readwrite',function(s){return s.put(m)})};
+var dbGetMsg=function(id){return tx('messages','readonly',function(s){return s.get(id)})};
+async function dbChat(id){var a=await tx('messages','readonly',function(s){return s.index('chat').getAll(id)});return a.sort(function(x,y){return x.ts-y.ts})}
+async function loadContacts(){S.contacts=await tx('contacts','readonly',function(s){return s.getAll()})}
+function contactById(id){return S.contacts.find(function(c){return c.id===id})}
+async function upsertContact(c){var ex=contactById(c.id);
+  if(ex){Object.assign(ex,c);c=ex}else{c=Object.assign({unread:0,muted:false,blocked:false,last:Date.now()},c);S.contacts.push(c)}
+  await dbPutContact(c);return c}
+
+/* ---------- session ---------- */
+function logout(){S.u=S.p=null;S.db=null;S.contacts=[];S.cur=null;localStorage.removeItem('sess');clearInterval(S.timer);go('login')}
+async function startSession(u,p,avatar){
+  S.u=u;S.p=p;S.me=avatar||null;
+  localStorage.setItem('sess',JSON.stringify({u:u,p:p}));
+  document.documentElement.style.setProperty('--accent',localStorage.getItem('accent_'+u.toLowerCase())||'#7c5cff');
+  await openDB();await loadContacts();
+  clearInterval(S.timer);S.timer=setInterval(poll,10000);poll();
+  go('home');
+}
+
+/* ---------- navigation ---------- */
+function go(v){S.view=v;$app.innerHTML='';$app.append(views[v]())}
+var views={};
+
+function field(label,type,id){
+  return h('div',{class:'field'},h('label',{for:id},label),
+    h('input',{class:'inp',id:id,type:type,placeholder:label,autocomplete:'off'}));}
+function val(id){return document.getElementById(id).value}
+
+views.login=function(){
+  var err=h('div',{class:'err'});
+  async function doLogin(){
+    var u=val('lu').trim(),p=val('lp');
+    if(!NAME_RE.test(u)||!NAME_RE.test(p)){err.textContent='Invalid username or password. '+RULE;return}
+    var r=await api('login',null,true).catch(function(){return {}});
+    r=await fetch('/api/login',{headers:{'x-u':u,'x-p':p}}).then(function(x){return x.json().then(function(j){j.ok=x.ok;return j})});
+    if(!r.ok){err.textContent='Incorrect username or password.';return}
+    startSession(r.u,p,r.avatar);
+  }
+  return h('div',{class:'center'},h('div',{class:'card'},
+    h('h1',{},'Login'),
+    h('div',{class:'fields'},field('Username','text','lu'),field('Password','password','lp')),
+    h('div',{class:'mid'},h('button',{class:'btn',onclick:doLogin},'Login')),
+    err,
+    h('div',{class:'under'},h('button',{class:'linkbtn',onclick:function(){go('register')}},"Don't have an account yet? Click here to create a new account.")),
+    h('div',{class:'under small'},h('button',{class:'linkbtn small',onclick:function(){go('forgot')}},'Forgot password'))));
+};
+
+views.forgot=function(){
+  var out=h('div',{class:'err'});
+  async function go2(){
+    var r=await api('forgot',{u:val('fu').trim()},true);
+    out.className='err';
+    if(r.status===404||r.error){out.textContent='Not found';return}
+    out.className='err ok';out.textContent='Your password starts with: '+r.hint;
+  }
+  return h('div',{class:'center'},backBtn(function(){go('login')}),h('div',{class:'card'},
+    h('h1',{},'Forgot password'),field('Username','text','fu'),
+    h('div',{class:'mid'},h('button',{class:'btn',onclick:go2},'Submit')),out));
+};
+
+views.register=function(){
+  var err=h('div',{class:'err'});
+  async function create(){
+    var u=val('ru').trim(),p=val('rp'),p2=val('rp2');
+    if(!NAME_RE.test(u)){err.textContent='Username: '+RULE;return}
+    if(!NAME_RE.test(p)){err.textContent='Password: '+RULE;return}
+    if(p!==p2){err.textContent='Passwords do not match.';return}
+    var r=await api('register',{u:u,p:p},true);
+    if(r.status===409){err.textContent='That username is already taken. Please select a new username.';return}
+    if(!r.ok){err.textContent='Could not create account.';return}
+    err.className='err ok';err.textContent='Account created!';toast('Account created!');
+    setTimeout(function(){startSession(u,p,null)},1200);
+  }
+  return h('div',{class:'center'},backBtn(function(){go('login')}),h('div',{class:'card'},
+    h('h1',{},'Create account'),
+    h('div',{class:'fields'},field('Username','text','ru'),field('Password','password','rp'),field('Retype password','password','rp2')),
+    h('div',{class:'mid'},h('button',{class:'btn',onclick:create},'Create account')),err));
+};
+
+/* ---------- profile ---------- */
+views.profile=function(){
+  var img=h('img',{class:'bigav',src:S.me||DONUT});
+  return h('div',{},backBtn(function(){go('home')}),h('div',{class:'page'},
+    h('h2',{style:'text-align:center'},S.u),img,
+    h('div',{class:'mid'},h('button',{class:'btn',onclick:function(){go('change')}},'Change profile'))));
+};
+function resizeImg(file){return new Promise(function(res,rej){
+  var img=new Image(),u=URL.createObjectURL(file);
+  img.onload=function(){var n=512,c=document.createElement('canvas');c.width=c.height=n;
+    var s=Math.min(img.width,img.height);
+    c.getContext('2d').drawImage(img,(img.width-s)/2,(img.height-s)/2,s,s,0,0,n,n);
+    URL.revokeObjectURL(u);res(c.toDataURL('image/jpeg',0.85))};
+  img.onerror=function(){rej(new Error('bad image'))};img.src=u;});}
+views.change=function(){
+  var input=h('input',{type:'file',accept:'image/*',style:'display:none'});
+  var drop=h('div',{class:'drop'},'Drag & drop an image here, or click to choose one');
+  async function pick(file){
+    if(!file||file.indexOf&&0)return;
+    if(!file.type||file.type.indexOf('image/')!==0){toast('Please choose an image');return}
+    var data;try{data=await resizeImg(file)}catch(e){toast('Could not read that image');return}
+    drop.innerHTML='';drop.append(h('img',{src:data,style:'max-width:100%;max-height:300px;border-radius:10px'}));
+    var yes=await confirmBox('Are you sure you want to change your profile picture?');
+    if(!yes){go('change');return}
+    var r=await api('avatar',{img:data});
+    if(!r.ok){toast('Upload failed');go('change');return}
+    S.me=data;delete avCache[S.u.toLowerCase()];toast('Profile updated');go('home');
+  }
+  drop.onclick=function(){input.click()};
+  input.onchange=function(){pick(input.files[0])};
+  drop.ondragover=function(e){e.preventDefault();drop.classList.add('over')};
+  drop.ondragleave=function(){drop.classList.remove('over')};
+  drop.ondrop=function(e){e.preventDefault();drop.classList.remove('over');pick(e.dataTransfer.files[0])};
+  return h('div',{},backBtn(function(){go('profile')}),h('div',{class:'page'},h('h2',{style:'text-align:center'},'Change profile'),drop,input));
+};
+
+/* ---------- settings ---------- */
+views.settings=function(){
+  var color=h('input',{type:'color',value:localStorage.getItem('accent_'+S.u.toLowerCase())||'#7c5cff'});
+  color.oninput=function(){document.documentElement.style.setProperty('--accent',color.value);
+    localStorage.setItem('accent_'+S.u.toLowerCase(),color.value)};
+  var perr=h('div',{class:'err'});
+  async function chpw(){
+    var a=val('np'),b=val('np2');
+    if(!NAME_RE.test(a)){perr.className='err';perr.textContent=RULE;return}
+    if(a!==b){perr.className='err';perr.textContent='Passwords do not match.';return}
+    var r=await api('password',{np:a});
+    if(!r.ok){perr.className='err';perr.textContent='Could not change password.';return}
+    S.p=a;localStorage.setItem('sess',JSON.stringify({u:S.u,p:a}));
+    perr.className='err ok';perr.textContent='Password changed.';
+  }
+  async function del(){
+    if(!await confirmBox('Delete your account permanently? This cannot be undone.'))return;
+    var r=await api('delete',{});if(!r.ok){toast('Failed');return}
+    var n='chat_'+S.u.toLowerCase();S.db.close();indexedDB.deleteDatabase(n);
+    localStorage.removeItem('accent_'+S.u.toLowerCase());logout();toast('Account deleted');
+  }
+  return h('div',{},backBtn(function(){go('home')}),h('div',{class:'page'},h('h2',{},'Settings'),
+    h('div',{class:'sec'},h('h3',{},'Theme colour'),color),
+    h('div',{class:'sec'},h('h3',{},'Change password'),field('New password','password','np'),field('Retype new password','password','np2'),
+      h('div',{},h('button',{class:'btn',onclick:chpw},'Change password')),perr),
+    h('div',{class:'sec'},h('h3',{},'Account'),
+      h('div',{},h('button',{class:'btn ghost',onclick:logout},'Log out')),
+      h('div',{},h('button',{class:'btn danger',onclick:del},'Delete account')))));
+};
+
+/* ---------- home ---------- */
+views.home=function(){
+  var search=h('input',{class:'inp',placeholder:'Search users',oninput:function(){S.q=search.value;renderList()}});
+  var split=h('div',{class:'split'+(S.cur?' chat-open':''),id:'split'},
+    h('aside',{class:'left'},
+      h('div',{class:'pad'},search,h('button',{class:'btn ghost',onclick:openFind},'+ Search users')),
+      h('div',{class:'scroll',id:'clist'})),
+    h('section',{class:'right',id:'pane'}));
+  var prof=h('button',{class:'profbtn',title:'Profile',onclick:function(){go('profile')}},h('img',{src:S.me||DONUT}));
+  setTimeout(function(){renderList();renderPane()},0);
+  return h('div',{style:'height:100%'},
+    h('header',{class:'top'},h('button',{class:'btn ghost',onclick:function(){go('settings')}},'\u2699 Settings'),h('strong',{},'Chat'),prof),split);
+};
+
+function closeMenus(){document.querySelectorAll('.menu').forEach(function(m){m.remove()})}
+document.addEventListener('click',closeMenus);
+function openMenu(btn,c){
+  closeMenus();var r=btn.getBoundingClientRect();
+  var m=h('div',{class:'menu',style:'top:'+(r.bottom+4)+'px;left:'+Math.max(8,r.right-140)+'px'},
+    h('button',{onclick:function(){c.muted=!c.muted;dbPutContact(c);renderList()}},c.muted?'Unmute':'Mute'),
+    h('button',{onclick:function(){c.blocked=!c.blocked;dbPutContact(c);renderList();renderPane()}},c.blocked?'Unblock':'Block'));
+  document.body.append(m);
+}
+function renderList(){
+  var box=document.getElementById('clist');if(!box)return;box.innerHTML='';
+  var q=S.q.toLowerCase();
+  S.contacts.filter(function(c){return c.name.toLowerCase().indexOf(q)>-1})
+   .sort(function(a,b){return (b.last||0)-(a.last||0)}).forEach(function(c){
+    var icon=c.type==='group'?h('div',{class:'gav'},c.name.slice(0,1).toUpperCase()):avImg(c.name);
+    var dots=h('button',{class:'dots',title:'Options',onclick:function(e){e.stopPropagation();openMenu(dots,c)}},'\u22EE');
+    box.append(h('div',{class:'contact'+(S.cur===c.id?' sel':''),onclick:function(){openChat(c.id)}},
+      icon,h('span',{class:'nm'},c.name+(c.blocked?' (blocked)':'')),
+      c.muted?h('span',{title:'Muted'},'\uD83D\uDD07'):null,
+      c.unread&&!c.muted?h('span',{class:'badge'},String(c.unread)):null,dots));
+  });
+}
+async function openChat(id){
+  S.cur=id;var c=contactById(id);if(c&&c.unread){c.unread=0;dbPutContact(c)}
+  var sp=document.getElementById('split');if(sp)sp.classList.add('chat-open');
+  renderList();renderPane();
+}
+function bubble(m,c){
+  var mine=m.from.toLowerCase()===S.u.toLowerCase(),d=new Date(m.ts);
+  return h('div',{class:'mrow '+(mine?'mine':'')},h('div',{class:'bubble'},
+    c.type==='group'&&!mine?h('div',{class:'who'},m.from):null,m.text,
+    h('div',{class:'tm'},d.getHours()+':'+String(d.getMinutes()).padStart(2,'0'))));
+}
+async function renderPane(){
+  var pane=document.getElementById('pane');if(!pane)return;pane.innerHTML='';
+  var c=contactById(S.cur);
+  if(!c){pane.append(h('div',{class:'empty'},'No chat selected'));return}
+  var msgs=h('div',{class:'msgs',id:'msgs'});
+  var inp=h('input',{class:'inp',placeholder:c.blocked?'You blocked this chat':'Message',disabled:c.blocked?'disabled':null});
+  if(!c.blocked)inp.removeAttribute('disabled');
+  async function send(){
+    var t=inp.value.trim();if(!t||c.blocked)return;inp.value='';
+    var r=await api('send',{to:c.type==='group'?c.id:c.name,text:t});
+    if(!r.ok){toast(r.error||'Send failed');inp.value=t;return}
+    var m={mid:r.msg.id,chat:c.id,from:S.u,text:t,ts:r.msg.ts};
+    await dbPutMsg(m);c.last=m.ts;dbPutContact(c);renderList();
+    msgs.append(bubble(m,c));msgs.scrollTop=msgs.scrollHeight;
+  }
+  inp.onkeydown=function(e){if(e.key==='Enter')send()};
+  var head=h('div',{class:'chead'},
+    h('button',{class:'btn ghost backm',onclick:function(){S.cur=null;document.getElementById('split').classList.remove('chat-open');renderList();renderPane()}},'\u2190'),
+    c.type==='group'?h('div',{class:'gav'},c.name.slice(0,1).toUpperCase()):avImg(c.name),
+    h('strong',{},c.name),c.type==='group'?h('span',{class:'hint'},(c.members||[]).join(', ')):null);
+  pane.append(head,msgs,h('div',{class:'compose'},inp,h('button',{class:'btn',onclick:send,disabled:c.blocked?'disabled':null},'Send')));
+  (await dbChat(c.id)).forEach(function(m){msgs.append(bubble(m,c))});
+  msgs.scrollTop=msgs.scrollHeight;
+}
+
+/* ---------- find users / groups ---------- */
+function openFind(){
+  var sel={},ov;
+  var res=h('div',{class:'scroll res',style:'min-height:120px;max-height:260px;border:1px solid var(--line);border-radius:8px'});
+  var q=h('input',{class:'inp',placeholder:'Search users'});
+  var gname=h('input',{class:'inp',placeholder:'Group name'});
+  var timer;
+  async function run(){
+    var r=await api('search?q='+encodeURIComponent(q.value.trim()));res.innerHTML='';
+    if(!r.users||!r.users.length){res.append(h('div',{class:'hint',style:'padding:12px'},'No users found'));return}
+    r.users.forEach(function(n){
+      var cb=h('input',{type:'checkbox',onchange:function(){if(cb.checked)sel[n]=1;else delete sel[n]}});
+      if(sel[n])cb.checked=true;
+      res.append(h('div',{class:'contact'},cb,avImg(n),h('span',{class:'nm'},n),
+        h('button',{class:'btn',onclick:async function(){
+          await upsertContact({id:n.toLowerCase(),name:n,type:'user'});ov.close();renderList();openChat(n.toLowerCase())}},'Chat')));
+    });
+  }
+  q.oninput=function(){clearTimeout(timer);timer=setTimeout(run,250)};
+  async function mk(){
+    var members=Object.keys(sel),name=gname.value.trim();
+    if(members.length<2||!name){toast('Pick 2+ users and enter a group name');return}
+    var r=await api('group',{name:name,members:members});
+    if(!r.ok){toast(r.error||'Failed');return}
+    await upsertContact({id:r.group.id,name:r.group.name,type:'group',members:r.group.members});
+    ov.close();renderList();openChat(r.group.id);
+  }
+  ov=overlay(h('div',{class:'modal'},h('h3',{},'Search users'),q,res,
+    h('div',{class:'hint'},'Tick two or more users to start a group chat.'),gname,
+    h('div',{class:'row2'},h('button',{class:'btn ghost',onclick:function(){ov.close()}},'Close'),h('button',{class:'btn',onclick:mk},'Create group chat'))));
+  run();
+}
+
+/* ---------- incoming messages ---------- */
+async function handle(it){
+  if(it.t==='group'){await upsertContact({id:it.id,name:it.name,type:'group',members:it.members});return}
+  if(it.t!=='msg')return;
+  var group=it.to.indexOf('g:')===0,id=group?it.to:it.from.toLowerCase();
+  var c=contactById(id);
+  if(!c)c=await upsertContact({id:id,name:group?'Group chat':it.from,type:group?'group':'user'});
+  if(c.blocked)return;
+  if(await dbGetMsg(it.id))return;
+  await dbPutMsg({mid:it.id,chat:id,from:it.from,text:it.text,ts:it.ts});
+  c.last=it.ts;if(S.cur!==id||document.hidden)c.unread=(c.unread||0)+1;
+  await dbPutContact(c);
+}
+async function poll(){
+  if(!S.u||S.polling)return;S.polling=true;
+  try{
+    var r=await api('poll');
+    if(r.status===401){logout();return}
+    var keys=[];
+    for(var i=0;i<(r.items||[]).length;i++){await handle(r.items[i]);keys.push(r.items[i].k)}
+    if(keys.length){await api('ack',{keys:keys});renderList();if(S.cur)renderPane()}
+  }catch(e){}finally{S.polling=false}
+}
+
+/* ---------- boot ---------- */
+(async function(){
+  var s=null;try{s=JSON.parse(localStorage.getItem('sess'))}catch(e){}
+  if(s&&s.u&&s.p){
+    var r=await fetch('/api/me',{headers:{'x-u':s.u,'x-p':s.p}}).then(function(x){return x.json().then(function(j){j.ok=x.ok;return j})}).catch(function(){return {}});
+    if(r.ok){startSession(r.u,s.p,r.avatar);return}
+  }
+  go('login');
+})();
+</script></body></html>`;
