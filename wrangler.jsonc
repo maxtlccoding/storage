@@ -1,8 +1,8 @@
 {
-  "name": "chat-app",
+  "name": "storage",
   "main": "worker.js",
   "compatibility_date": "2025-01-01",
   "kv_namespaces": [
-    { "binding": "DB" }
+    { "binding": "DB", "id": "785c7f2767a94ce5b87e28f18463424a" }
   ]
 }
