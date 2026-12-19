@@ -59,12 +59,11 @@ async function api(req, env, url) {
       await Promise.all(l.keys.map(k => env.DB.delete(k.name)));
       return json({ ok: true });
     }
-    case 'search': {
-      const q = (url.searchParams.get('q') || '').toLowerCase();
-      const l = await env.DB.list({ prefix: 'user:', limit: 1000 });
-      const names = l.keys.map(k => (k.metadata && k.metadata.n) || k.name.slice(5))
-        .filter(n => n.toLowerCase() !== lower && n.toLowerCase().includes(q)).slice(0, 30);
-      return json({ users: names });
+    case 'search': { // exact username only (case-insensitive)
+      const q = (url.searchParams.get('q') || '').trim();
+      if (!q) return json({ users: [] });
+      const u = await getUser(env, q);
+      return json({ users: u && u.u.toLowerCase() !== lower ? [u.u] : [] });
     }
     case 'group': {
       const name = String(b.name || '').trim().slice(0, 40);
@@ -504,18 +503,29 @@ async function renderPane(){
 
 /* ---------- find users / groups ---------- */
 function openFind(){
-  var sel={},ov;
-  var res=h('div',{class:'scroll res',style:'min-height:120px;max-height:260px;border:1px solid var(--line);border-radius:8px'});
-  var q=h('input',{class:'inp',placeholder:'Search users'});
+  var sel={},ov,token=0;
+  var res=h('div',{class:'res',style:'min-height:90px;border:1px solid var(--line);border-radius:8px;overflow:hidden'});
+  var q=h('input',{class:'inp',placeholder:'Type the exact username'});
   var gname=h('input',{class:'inp',placeholder:'Group name'});
+  var chips=h('div',{class:'hint'});
   var timer;
+  function drawChips(){
+    chips.innerHTML='';var n=Object.keys(sel);
+    chips.append(n.length?'Group members: ':'Tick \u201cAdd to group\u201d on users you find to start a group chat.');
+    n.forEach(function(x){chips.append(h('button',{class:'linkbtn',title:'Remove',onclick:function(){delete sel[x];drawChips();run()}},x+' \u2715'),' ')});
+  }
   async function run(){
-    var r=await api('search?q='+encodeURIComponent(q.value.trim()));res.innerHTML='';
-    if(!r.users||!r.users.length){res.append(h('div',{class:'hint',style:'padding:12px'},'No users found'));return}
+    var t=q.value.trim(),my=++token;res.innerHTML='';
+    if(!t){res.append(h('div',{class:'hint',style:'padding:14px'},'Type a full username to find someone.'));return}
+    var r=await api('search?q='+encodeURIComponent(t));
+    if(my!==token)return;res.innerHTML='';
+    if(!r.users||!r.users.length){res.append(h('div',{class:'hint',style:'padding:14px'},'No user found with that exact name.'));return}
     r.users.forEach(function(n){
-      var cb=h('input',{type:'checkbox',onchange:function(){if(cb.checked)sel[n]=1;else delete sel[n]}});
+      var cb=h('input',{type:'checkbox',onchange:function(){if(cb.checked)sel[n]=1;else delete sel[n];drawChips()}});
       if(sel[n])cb.checked=true;
-      res.append(h('div',{class:'contact'},cb,avImg(n),h('span',{class:'nm'},n),
+      res.append(h('div',{class:'contact',style:'cursor:default'},
+        avImg(n,'av'),h('span',{class:'nm'},n),
+        h('label',{class:'hint',style:'display:flex;gap:4px;align-items:center'},cb,'Add to group'),
         h('button',{class:'btn',onclick:async function(){
           await upsertContact({id:n.toLowerCase(),name:n,type:'user'});ov.close();renderList();openChat(n.toLowerCase())}},'Chat')));
     });
@@ -529,10 +539,9 @@ function openFind(){
     await upsertContact({id:r.group.id,name:r.group.name,type:'group',members:r.group.members});
     ov.close();renderList();openChat(r.group.id);
   }
-  ov=overlay(h('div',{class:'modal'},h('h3',{},'Search users'),q,res,
-    h('div',{class:'hint'},'Tick two or more users to start a group chat.'),gname,
+  ov=overlay(h('div',{class:'modal'},h('h3',{},'Search users'),q,res,chips,gname,
     h('div',{class:'row2'},h('button',{class:'btn ghost',onclick:function(){ov.close()}},'Close'),h('button',{class:'btn',onclick:mk},'Create group chat'))));
-  run();
+  drawChips();run();
 }
 
 /* ---------- incoming messages ---------- */
