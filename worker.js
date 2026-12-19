@@ -144,6 +144,8 @@ const HTML = String.raw`<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Chat</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22%3E%3Crect width=%22100%22 height=%22100%22 rx=%2222%22 fill=%22%231b1b2e%22/%3E%3Cg fill=%22none%22 stroke-width=%229%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cpath d=%22M25 24L38 72%22 stroke=%22%23e8505b%22/%3E%3Cpath d=%22M38 72L45 50%22 stroke=%22%23f9b933%22/%3E%3Cpath d=%22M44 52L50 36L56 52%22 stroke=%22%232fb36b%22/%3E%3Cpath d=%22M55 50L62 72%22 stroke=%22%233b8be8%22/%3E%3Cpath d=%22M62 72L75 24%22 stroke=%22%238b5cf6%22/%3E%3C/g%3E%3C/svg%3E">
+<link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22%3E%3Crect width=%22100%22 height=%22100%22 rx=%2222%22 fill=%22%231b1b2e%22/%3E%3Cg fill=%22none%22 stroke-width=%229%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cpath d=%22M25 24L38 72%22 stroke=%22%23e8505b%22/%3E%3Cpath d=%22M38 72L45 50%22 stroke=%22%23f9b933%22/%3E%3Cpath d=%22M44 52L50 36L56 52%22 stroke=%22%232fb36b%22/%3E%3Cpath d=%22M55 50L62 72%22 stroke=%22%233b8be8%22/%3E%3Cpath d=%22M62 72L75 24%22 stroke=%22%238b5cf6%22/%3E%3C/g%3E%3C/svg%3E">
 <style>
 :root{--accent:#7c5cff;--bg:#0f1117;--panel:#171a23;--panel2:#1f2330;--text:#e8eaf0;--mute:#8a90a2;--line:#2a2f3e}
 *{box-sizing:border-box}
