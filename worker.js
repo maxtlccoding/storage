@@ -231,6 +231,7 @@ var $app=document.getElementById('app');
 function h(tag,attrs){
   var e=document.createElement(tag);attrs=attrs||{};
   for(var k in attrs){var v=attrs[k];
+    if(v==null||v===false)continue;
     if(k==='class')e.className=v;
     else if(k.indexOf('on')===0)e.addEventListener(k.slice(2),v);
     else e.setAttribute(k,v);}
