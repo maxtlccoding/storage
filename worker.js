@@ -1,6 +1,8 @@
 // Cloudflare Worker: single-file chat app (UI + API).
 // Bindings required: KV namespace `DB`. Optional secret: ADMIN_KEY (for /admin?key=...)
 
+import { DurableObject } from 'cloudflare:workers';
+
 const NAME_RE = /^[A-Za-z0-9@#$_+-]{5,}$/;
 const json = (o, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { 'content-type': 'application/json' } });
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -16,8 +18,9 @@ async function auth(req, env) {
   return u && u.p === req.headers.get('x-p') ? u : null;
 }
 const rand = () => Math.random().toString(36).slice(2, 10);
+const inbox = (env, lower) => env.INBOX.get(env.INBOX.idFromName(lower));
 const putInbox = (env, lower, item) =>
-  env.DB.put(`in:${lower}:${String(Date.now()).padStart(15, '0')}:${rand()}`, JSON.stringify(item), { expirationTtl: 60 * 60 * 24 * 30 });
+  inbox(env, lower).fetch('http://do/push', { method: 'POST', body: JSON.stringify(item) });
 
 async function api(req, env, url) {
   const p = url.pathname.slice(5);
@@ -55,8 +58,7 @@ async function api(req, env, url) {
       me.p = b.np; await saveUser(env, me); return json({ ok: true });
     case 'delete': {
       await env.DB.delete('user:' + lower);
-      const l = await env.DB.list({ prefix: `in:${lower}:` });
-      await Promise.all(l.keys.map(k => env.DB.delete(k.name)));
+      await inbox(env, lower).fetch('http://do/clear', { method: 'POST' });
       return json({ ok: true });
     }
     case 'search': { // exact username only (case-insensitive)
@@ -95,18 +97,10 @@ async function api(req, env, url) {
       }
       return json({ msg });
     }
-    case 'poll': {
-      const l = await env.DB.list({ prefix: `in:${lower}:`, limit: 100 });
-      const items = (await Promise.all(l.keys.map(async k => {
-        const v = await env.DB.get(k.name);
-        return v ? { ...JSON.parse(v), k: k.name } : null;
-      }))).filter(Boolean);
-      return json({ items });
-    }
+    case 'poll': return inbox(env, lower).fetch('http://do/poll');
     case 'ack': {
-      const keys = (Array.isArray(b.keys) ? b.keys : []).filter(k => typeof k === 'string' && k.startsWith(`in:${lower}:`));
-      await Promise.all(keys.map(k => env.DB.delete(k)));
-      return json({ ok: true });
+      const keys = (Array.isArray(b.keys) ? b.keys : []).filter(k => typeof k === 'string');
+      return inbox(env, lower).fetch('http://do/ack', { method: 'POST', body: JSON.stringify({ keys }) });
     }
   }
   return json({ error: 'not found' }, 404);
@@ -132,12 +126,70 @@ export default {
     const url = new URL(req.url);
     try {
       if (url.pathname === '/') return new Response(HTML, { headers: { 'content-type': 'text/html;charset=utf-8' } });
+      if (url.pathname === '/ws') {
+        const u = (url.searchParams.get('u') || '').toLowerCase();
+        if (!NAME_RE.test(u) || req.headers.get('Upgrade') !== 'websocket') return new Response('Bad request', { status: 400 });
+        return inbox(env, u).fetch(new Request('http://do/ws?owner=' + encodeURIComponent(u), req));
+      }
       if (url.pathname === '/admin') return await admin(env, url);
       if (url.pathname.startsWith('/api/')) return await api(req, env, url);
     } catch (e) { return json({ error: 'server error' }, 500); }
     return new Response('Not found', { status: 404 });
   }
 };
+
+// One Durable Object per user = that user's inbox. Holds undelivered messages
+// and pushes them over a WebSocket the instant they arrive.
+export class Inbox extends DurableObject {
+  async fetch(req) {
+    const url = new URL(req.url);
+    if (url.pathname === '/ws') {
+      const pair = new WebSocketPair();
+      this.ctx.acceptWebSocket(pair[1]);
+      pair[1].serializeAttachment({ owner: url.searchParams.get('owner'), ok: false });
+      return new Response(null, { status: 101, webSocket: pair[0] });
+    }
+    if (url.pathname === '/push') {
+      const item = await req.json();
+      item.k = `in:${String(Date.now()).padStart(15, '0')}:${rand()}`;
+      await this.ctx.storage.put(item.k, item);
+      for (const ws of this.ctx.getWebSockets()) {
+        const a = ws.deserializeAttachment();
+        if (a && a.ok) try { ws.send(JSON.stringify({ items: [item] })); } catch (e) {}
+      }
+      return new Response('ok');
+    }
+    if (url.pathname === '/poll') {
+      const m = await this.ctx.storage.list({ prefix: 'in:', limit: 100 });
+      return json({ items: [...m.values()] });
+    }
+    if (url.pathname === '/ack') {
+      const { keys } = await req.json();
+      await this.ctx.storage.delete(keys.filter(k => k.startsWith('in:')).slice(0, 128));
+      return json({ ok: true });
+    }
+    if (url.pathname === '/clear') {
+      await this.ctx.storage.deleteAll();
+      for (const ws of this.ctx.getWebSockets()) try { ws.close(1000, 'deleted'); } catch (e) {}
+      return json({ ok: true });
+    }
+    return new Response('Not found', { status: 404 });
+  }
+  async webSocketMessage(ws, raw) {
+    let m; try { m = JSON.parse(raw); } catch (e) { return; }
+    const a = ws.deserializeAttachment() || {};
+    if (m.auth) {
+      const u = await getUser(this.env, m.auth.u);
+      if (!u || u.p !== m.auth.p || u.u.toLowerCase() !== a.owner) { ws.close(4001, 'auth'); return; }
+      ws.serializeAttachment({ owner: a.owner, ok: true });
+      const list = await this.ctx.storage.list({ prefix: 'in:', limit: 100 });
+      ws.send(JSON.stringify({ items: [...list.values()] }));
+    } else if (m.ack && a.ok && Array.isArray(m.ack)) {
+      await this.ctx.storage.delete(m.ack.filter(k => typeof k === 'string' && k.startsWith('in:')).slice(0, 128));
+    }
+  }
+  async webSocketClose(ws, code) { try { ws.close(code, 'bye'); } catch (e) {} }
+}
 
 const HTML = String.raw`<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
@@ -293,13 +345,13 @@ async function upsertContact(c){var ex=contactById(c.id);
   await dbPutContact(c);return c}
 
 /* ---------- session ---------- */
-function logout(){S.u=S.p=null;S.db=null;S.contacts=[];S.cur=null;localStorage.removeItem('sess');clearInterval(S.timer);go('login')}
+function logout(){clearTimeout(S.wsRetry);var w0=S.ws;S.ws=null;if(w0)try{w0.close()}catch(e){}S.u=S.p=null;S.db=null;S.contacts=[];S.cur=null;localStorage.removeItem('sess');clearInterval(S.timer);go('login')}
 async function startSession(u,p,avatar){
   S.u=u;S.p=p;S.me=avatar||null;
   localStorage.setItem('sess',JSON.stringify({u:u,p:p}));
   document.documentElement.style.setProperty('--accent',localStorage.getItem('accent_'+u.toLowerCase())||'#7c5cff');
   await openDB();await loadContacts();
-  clearInterval(S.timer);S.timer=setInterval(poll,10000);poll();
+  clearInterval(S.timer);S.timer=setInterval(poll,30000);connectWS();poll();
   go('home');
 }
 
@@ -546,26 +598,44 @@ function openFind(){
 
 /* ---------- incoming messages ---------- */
 async function handle(it){
-  if(it.t==='group'){await upsertContact({id:it.id,name:it.name,type:'group',members:it.members});return}
-  if(it.t!=='msg')return;
+  if(it.t==='group'){await upsertContact({id:it.id,name:it.name,type:'group',members:it.members});return null}
+  if(it.t!=='msg')return null;
   var group=it.to.indexOf('g:')===0,id=group?it.to:it.from.toLowerCase();
   var c=contactById(id);
   if(!c)c=await upsertContact({id:id,name:group?'Group chat':it.from,type:group?'group':'user'});
-  if(c.blocked)return;
-  if(await dbGetMsg(it.id))return;
-  await dbPutMsg({mid:it.id,chat:id,from:it.from,text:it.text,ts:it.ts});
+  if(c.blocked)return null;
+  if(await dbGetMsg(it.id))return null;
+  var m={mid:it.id,chat:id,from:it.from,text:it.text,ts:it.ts};
+  await dbPutMsg(m);
   c.last=it.ts;if(S.cur!==id||document.hidden)c.unread=(c.unread||0)+1;
-  await dbPutContact(c);
+  await dbPutContact(c);return m;
 }
-async function poll(){
-  if(!S.u||S.polling)return;S.polling=true;
-  try{
-    var r=await api('poll');
-    if(r.status===401){logout();return}
+var chain=Promise.resolve();
+function receive(items){
+  chain=chain.then(async function(){
     var keys=[];
-    for(var i=0;i<(r.items||[]).length;i++){await handle(r.items[i]);keys.push(r.items[i].k)}
-    if(keys.length){await api('ack',{keys:keys});renderList();if(S.cur)renderPane()}
-  }catch(e){}finally{S.polling=false}
+    for(var i=0;i<items.length;i++){
+      var m=null;try{m=await handle(items[i])}catch(e){}
+      keys.push(items[i].k);
+      var box=document.getElementById('msgs');
+      if(m&&m.chat===S.cur&&box){box.append(bubble(m,contactById(m.chat)));box.scrollTop=box.scrollHeight}
+    }
+    if(!keys.length)return;
+    if(S.ws&&S.ws.readyState===1)S.ws.send(JSON.stringify({ack:keys}));else await api('ack',{keys:keys});
+    renderList();
+  }).catch(function(){});
+}
+function connectWS(){
+  if(!S.u)return;clearTimeout(S.wsRetry);
+  var ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws?u='+encodeURIComponent(S.u));
+  S.ws=ws;
+  ws.onopen=function(){ws.send(JSON.stringify({auth:{u:S.u,p:S.p}}))};
+  ws.onmessage=function(e){var d;try{d=JSON.parse(e.data)}catch(x){return}if(d.items&&d.items.length)receive(d.items)};
+  ws.onclose=function(ev){if(S.ws!==ws||!S.u)return;if(ev.code===4001)return;S.wsRetry=setTimeout(connectWS,3000)};
+}
+async function poll(){ // safety net in case the socket is down
+  if(!S.u||(S.ws&&S.ws.readyState===1))return;
+  try{var r=await api('poll');if(r.status===401){logout();return}if(r.items&&r.items.length)receive(r.items)}catch(e){}
 }
 
 /* ---------- boot ---------- */

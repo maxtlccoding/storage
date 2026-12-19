@@ -2,6 +2,8 @@
   "name": "storage",
   "main": "worker.js",
   "compatibility_date": "2025-01-01",
+  "durable_objects": { "bindings": [{ "name": "INBOX", "class_name": "Inbox" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Inbox"] }],
   "kv_namespaces": [
     { "binding": "DB", "id": "785c7f2767a94ce5b87e28f18463424a" }
   ]
