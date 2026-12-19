@@ -67,6 +67,12 @@ async function api(req, env, url) {
       const u = await getUser(env, q);
       return json({ users: u && u.u.toLowerCase() !== lower ? [u.u] : [] });
     }
+    case 'exists': { // returns which of the given usernames no longer exist
+      const names = (url.searchParams.get('u') || '').split(',').filter(Boolean).slice(0, 100);
+      const gone = [];
+      for (const n of names) if (!(await getUser(env, n))) gone.push(n);
+      return json({ gone });
+    }
     case 'group': {
       const name = String(b.name || '').trim().slice(0, 40);
       const members = [me.u];
@@ -338,6 +344,27 @@ var dbPutContact=function(c){return tx('contacts','readwrite',function(s){return
 var dbPutMsg=function(m){return tx('messages','readwrite',function(s){return s.put(m)})};
 var dbGetMsg=function(id){return tx('messages','readonly',function(s){return s.get(id)})};
 async function dbChat(id){var a=await tx('messages','readonly',function(s){return s.index('chat').getAll(id)});return a.sort(function(x,y){return x.ts-y.ts})}
+function dbDelChat(id){return new Promise(function(res,rej){
+  var t=S.db.transaction(['contacts','messages'],'readwrite');
+  t.objectStore('contacts').delete(id);
+  var st=t.objectStore('messages'),rq=st.index('chat').getAllKeys(id);
+  rq.onsuccess=function(){rq.result.forEach(function(k){st.delete(k)})};
+  t.oncomplete=function(){res()};t.onerror=function(){rej(t.error)};});}
+async function pruneGone(){ // remove people whose accounts were deleted
+  if(!S.u||!S.db)return;
+  var users=S.contacts.filter(function(c){return c.type==='user'});
+  if(!users.length)return;
+  var r=await api('exists?u='+encodeURIComponent(users.map(function(c){return c.name}).join(',')));
+  if(!r.ok||!r.gone||!r.gone.length)return;
+  var gone=r.gone.map(function(n){return n.toLowerCase()});
+  for(var i=0;i<users.length;i++){
+    if(gone.indexOf(users[i].name.toLowerCase())<0)continue;
+    await dbDelChat(users[i].id);
+    S.contacts=S.contacts.filter(function(c){return c.id!==users[i].id});
+    if(S.cur===users[i].id){S.cur=null;var sp=document.getElementById('split');if(sp)sp.classList.remove('chat-open')}
+  }
+  renderList();renderPane();
+}
 async function loadContacts(){S.contacts=await tx('contacts','readonly',function(s){return s.getAll()})}
 function contactById(id){return S.contacts.find(function(c){return c.id===id})}
 async function upsertContact(c){var ex=contactById(c.id);
@@ -345,13 +372,13 @@ async function upsertContact(c){var ex=contactById(c.id);
   await dbPutContact(c);return c}
 
 /* ---------- session ---------- */
-function logout(){clearTimeout(S.wsRetry);var w0=S.ws;S.ws=null;if(w0)try{w0.close()}catch(e){}S.u=S.p=null;S.db=null;S.contacts=[];S.cur=null;localStorage.removeItem('sess');clearInterval(S.timer);go('login')}
+function logout(){clearInterval(S.pruneTimer);clearTimeout(S.wsRetry);var w0=S.ws;S.ws=null;if(w0)try{w0.close()}catch(e){}S.u=S.p=null;S.db=null;S.contacts=[];S.cur=null;localStorage.removeItem('sess');clearInterval(S.timer);go('login')}
 async function startSession(u,p,avatar){
   S.u=u;S.p=p;S.me=avatar||null;
   localStorage.setItem('sess',JSON.stringify({u:u,p:p}));
   document.documentElement.style.setProperty('--accent',localStorage.getItem('accent_'+u.toLowerCase())||'#7c5cff');
   await openDB();await loadContacts();
-  clearInterval(S.timer);S.timer=setInterval(poll,30000);connectWS();poll();
+  clearInterval(S.timer);S.timer=setInterval(poll,30000);connectWS();poll();pruneGone().catch(function(){});clearInterval(S.pruneTimer);S.pruneTimer=setInterval(function(){pruneGone().catch(function(){})},300000);
   go('home');
 }
 
@@ -538,7 +565,7 @@ async function renderPane(){
   async function send(){
     var t=inp.value.trim();if(!t||c.blocked)return;inp.value='';
     var r=await api('send',{to:c.type==='group'?c.id:c.name,text:t});
-    if(!r.ok){toast(r.error||'Send failed');inp.value=t;return}
+    if(!r.ok){if(r.status===404&&c.type==='user'){toast('This user no longer exists');pruneGone();return}toast(r.error||'Send failed');inp.value=t;return}
     var m={mid:r.msg.id,chat:c.id,from:S.u,text:t,ts:r.msg.ts};
     await dbPutMsg(m);c.last=m.ts;dbPutContact(c);renderList();
     msgs.append(bubble(m,c));msgs.scrollTop=msgs.scrollHeight;
