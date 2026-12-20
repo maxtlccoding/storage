@@ -22,7 +22,84 @@ const inbox = (env, lower) => env.INBOX.get(env.INBOX.idFromName(lower));
 const putInbox = (env, lower, item) =>
   inbox(env, lower).fetch('http://do/push', { method: 'POST', body: JSON.stringify(item) });
 
-async function api(req, env, url) {
+/* ---------- Web Push (VAPID + RFC 8291 aes128gcm) ----------
+   Secrets required: VAPID_PUBLIC (base64url, 65-byte raw P-256 key), VAPID_PRIVATE (base64url, 32-byte d).
+   Optional: VAPID_SUBJECT (mailto: or https: URL). */
+const b64u = {
+  enc: b => { let s = ''; for (const x of new Uint8Array(b)) s += String.fromCharCode(x); return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); },
+  dec: t => { t = t.replace(/-/g, '+').replace(/_/g, '/'); while (t.length % 4) t += '='; return Uint8Array.from(atob(t), c => c.charCodeAt(0)); }
+};
+const cat = (...a) => { const o = new Uint8Array(a.reduce((n, x) => n + x.length, 0)); let i = 0; for (const x of a) { o.set(x, i); i += x.length; } return o; };
+const te = new TextEncoder();
+
+async function hkdf(salt, ikm, info, len) {
+  const k = await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info }, k, len * 8));
+}
+async function encryptPush(sub, payload) {
+  const uaPub = b64u.dec(sub.keys.p256dh), auth = b64u.dec(sub.keys.auth);
+  const eph = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const asPub = new Uint8Array(await crypto.subtle.exportKey('raw', eph.publicKey));
+  const uaKey = await crypto.subtle.importKey('raw', uaPub, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const ecdh = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: uaKey }, eph.privateKey, 256));
+  const ikm = await hkdf(auth, ecdh, cat(te.encode('WebPush: info\0'), uaPub, asPub), 32);
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const cek = await hkdf(salt, ikm, te.encode('Content-Encoding: aes128gcm\0'), 16);
+  const nonce = await hkdf(salt, ikm, te.encode('Content-Encoding: nonce\0'), 12);
+  const key = await crypto.subtle.importKey('raw', cek, 'AES-GCM', false, ['encrypt']);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, key, cat(te.encode(payload), new Uint8Array([2]))));
+  return cat(salt, new Uint8Array([0, 0, 16, 0, 65]), asPub, ct);
+}
+async function vapidHeader(env, endpoint) {
+  const pub = b64u.dec(env.VAPID_PUBLIC);
+  const key = await crypto.subtle.importKey('jwk', {
+    kty: 'EC', crv: 'P-256', x: b64u.enc(pub.slice(1, 33)), y: b64u.enc(pub.slice(33, 65)), d: env.VAPID_PRIVATE
+  }, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  const head = b64u.enc(te.encode(JSON.stringify({ typ: 'JWT', alg: 'ES256' })));
+  const body = b64u.enc(te.encode(JSON.stringify({
+    aud: new URL(endpoint).origin, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: env.VAPID_SUBJECT || 'mailto:admin@example.com'
+  })));
+  const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, te.encode(head + '.' + body));
+  return 'vapid t=' + head + '.' + body + '.' + b64u.enc(sig) + ', k=' + env.VAPID_PUBLIC;
+}
+// Sends a push to every device a user registered. Expired subscriptions are removed.
+async function sendPush(env, lower, data) {
+  if (!env.VAPID_PUBLIC || !env.VAPID_PRIVATE) return;
+  const subs = JSON.parse((await env.DB.get('push:' + lower)) || '[]');
+  if (!subs.length) return;
+  const dead = new Set(), body = JSON.stringify(data);
+  await Promise.all(subs.map(async sub => {
+    try {
+      const r = await fetch(sub.endpoint, {
+        method: 'POST',
+        headers: {
+          'content-encoding': 'aes128gcm', 'content-type': 'application/octet-stream',
+          ttl: '86400', urgency: 'high', authorization: await vapidHeader(env, sub.endpoint)
+        },
+        body: await encryptPush(sub, body)
+      });
+      if (r.status === 404 || r.status === 410) dead.add(sub.endpoint);
+    } catch (e) {}
+  }));
+  if (dead.size) {
+    const keep = subs.filter(x => !dead.has(x.endpoint));
+    if (keep.length) await env.DB.put('push:' + lower, JSON.stringify(keep));
+    else await env.DB.delete('push:' + lower);
+  }
+}
+// Push only when the recipient has no live, authenticated socket (the DO tells us via x-offline).
+async function deliver(env, ctx, lower, msg, fromName, groupName) {
+  const r = await putInbox(env, lower, msg);
+  if (r.headers.get('x-offline') === '1') {
+    const text = msg.text.length > 140 ? msg.text.slice(0, 137) + '...' : msg.text;
+    ctx.waitUntil(sendPush(env, lower, {
+      title: groupName || fromName, body: groupName ? fromName + ': ' + text : text,
+      tag: groupName ? msg.to : fromName.toLowerCase()
+    }));
+  }
+}
+
+async function api(req, env, ctx, url) {
   const p = url.pathname.slice(5);
   const b = req.method === 'POST' ? await req.json().catch(() => ({})) : {};
 
@@ -38,6 +115,7 @@ async function api(req, env, url) {
     // Reveals only the first half of the password. Change "/ 2" to reveal more.
     return json({ hint: u.p.slice(0, Math.floor(u.p.length / 2)) });
   }
+  if (p === 'vapid') return json({ key: env.VAPID_PUBLIC || null });
   if (p === 'profile') { // public: avatar of any user
     const u = await getUser(env, url.searchParams.get('u'));
     return u ? json({ u: u.u, avatar: u.avatar }) : json({ error: 'notfound' }, 404);
@@ -56,8 +134,22 @@ async function api(req, env, url) {
     case 'password':
       if (!NAME_RE.test(b.np || '')) return json({ error: 'invalid' }, 400);
       me.p = b.np; await saveUser(env, me); return json({ ok: true });
+    case 'pushsub': {
+      const s = b.sub;
+      if (!s || typeof s.endpoint !== 'string' || !s.endpoint.startsWith('https://') || !s.keys || typeof s.keys.p256dh !== 'string' || typeof s.keys.auth !== 'string') return json({ error: 'bad subscription' }, 400);
+      const list = JSON.parse((await env.DB.get('push:' + lower)) || '[]').filter(x => x.endpoint !== s.endpoint);
+      list.push({ endpoint: s.endpoint, keys: { p256dh: s.keys.p256dh, auth: s.keys.auth } });
+      await env.DB.put('push:' + lower, JSON.stringify(list.slice(-5)));
+      return json({ ok: true });
+    }
+    case 'pushunsub': {
+      const list = JSON.parse((await env.DB.get('push:' + lower)) || '[]').filter(x => x.endpoint !== b.endpoint);
+      if (list.length) await env.DB.put('push:' + lower, JSON.stringify(list)); else await env.DB.delete('push:' + lower);
+      return json({ ok: true });
+    }
     case 'delete': {
       await env.DB.delete('user:' + lower);
+      await env.DB.delete('push:' + lower);
       await inbox(env, lower).fetch('http://do/clear', { method: 'POST' });
       return json({ ok: true });
     }
@@ -94,12 +186,12 @@ async function api(req, env, url) {
       if (to.startsWith('g:')) {
         const g = JSON.parse((await env.DB.get('group:' + to)) || 'null');
         if (!g || !g.members.some(m => m.toLowerCase() === lower)) return json({ error: 'no such group' }, 404);
-        for (const m of g.members) if (m.toLowerCase() !== lower) await putInbox(env, m.toLowerCase(), msg);
+        for (const m of g.members) if (m.toLowerCase() !== lower) await deliver(env, ctx, m.toLowerCase(), msg, me.u, g.name);
       } else {
         const t = await getUser(env, to);
         if (!t) return json({ error: 'no such user' }, 404);
         msg.to = t.u;
-        await putInbox(env, t.u.toLowerCase(), msg);
+        await deliver(env, ctx, t.u.toLowerCase(), msg, me.u, null);
       }
       return json({ msg });
     }
@@ -128,7 +220,7 @@ async function admin(env, url) {
 }
 
 export default {
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
     const url = new URL(req.url);
     try {
       if (url.pathname === '/') return new Response(HTML, { headers: { 'content-type': 'text/html;charset=utf-8' } });
@@ -137,8 +229,11 @@ export default {
         if (!NAME_RE.test(u) || req.headers.get('Upgrade') !== 'websocket') return new Response('Bad request', { status: 400 });
         return inbox(env, u).fetch(new Request('http://do/ws?owner=' + encodeURIComponent(u), req));
       }
+      if (url.pathname === '/sw.js') return new Response(SW, { headers: { 'content-type': 'text/javascript;charset=utf-8', 'cache-control': 'no-cache' } });
+      if (url.pathname === '/manifest.webmanifest') return new Response(MANIFEST, { headers: { 'content-type': 'application/manifest+json' } });
+      if (url.pathname === '/icon.svg') return new Response(ICON, { headers: { 'content-type': 'image/svg+xml', 'cache-control': 'public, max-age=86400' } });
       if (url.pathname === '/admin') return await admin(env, url);
-      if (url.pathname.startsWith('/api/')) return await api(req, env, url);
+      if (url.pathname.startsWith('/api/')) return await api(req, env, ctx, url);
     } catch (e) { return json({ error: 'server error' }, 500); }
     return new Response('Not found', { status: 404 });
   }
@@ -159,11 +254,12 @@ export class Inbox extends DurableObject {
       const item = await req.json();
       item.k = `in:${String(Date.now()).padStart(15, '0')}:${rand()}`;
       await this.ctx.storage.put(item.k, item);
+      let live = 0;
       for (const ws of this.ctx.getWebSockets()) {
         const a = ws.deserializeAttachment();
-        if (a && a.ok) try { ws.send(JSON.stringify({ items: [item] })); } catch (e) {}
+        if (a && a.ok) try { ws.send(JSON.stringify({ items: [item] })); live++; } catch (e) {}
       }
-      return new Response('ok');
+      return new Response('ok', { headers: { 'x-offline': live ? '0' : '1' } });
     }
     if (url.pathname === '/poll') {
       const m = await this.ctx.storage.list({ prefix: 'in:', limit: 100 });
@@ -197,11 +293,41 @@ export class Inbox extends DurableObject {
   async webSocketClose(ws, code) { try { ws.close(code, 'bye'); } catch (e) {} }
 }
 
+const MANIFEST = JSON.stringify({
+  name: 'Chat', short_name: 'Chat', start_url: '/', scope: '/', display: 'standalone',
+  background_color: '#0f1117', theme_color: '#0f1117',
+  icons: [{ src: '/icon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any' }]
+});
+const ICON = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"22\" fill=\"#1b1b2e\"/><g fill=\"none\" stroke-width=\"9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M25 24L38 72\" stroke=\"#e8505b\"/><path d=\"M38 72L45 50\" stroke=\"#f9b933\"/><path d=\"M44 52L50 36L56 52\" stroke=\"#2fb36b\"/><path d=\"M55 50L62 72\" stroke=\"#3b8be8\"/><path d=\"M62 72L75 24\" stroke=\"#8b5cf6\"/></g></svg>";
+const SW = String.raw`self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
+self.addEventListener('push', e => {
+  let d = {};
+  try { d = e.data.json(); } catch (x) {}
+  e.waitUntil((async () => {
+    const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    if (wins.some(w => w.visibilityState === 'visible')) return;
+    await self.registration.showNotification(d.title || 'New message', {
+      body: d.body || '', tag: d.tag || 'chat', renotify: true, icon: '/icon.svg', badge: '/icon.svg'
+    });
+  })());
+});
+self.addEventListener('notificationclick', e => {
+  e.notification.close();
+  e.waitUntil((async () => {
+    const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    if (wins.length) return wins[0].focus();
+    return self.clients.openWindow('/');
+  })());
+});`;
+
 const HTML = String.raw`<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Chat</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22%3E%3Crect width=%22100%22 height=%22100%22 rx=%2222%22 fill=%22%231b1b2e%22/%3E%3Cg fill=%22none%22 stroke-width=%229%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cpath d=%22M25 24L38 72%22 stroke=%22%23e8505b%22/%3E%3Cpath d=%22M38 72L45 50%22 stroke=%22%23f9b933%22/%3E%3Cpath d=%22M44 52L50 36L56 52%22 stroke=%22%232fb36b%22/%3E%3Cpath d=%22M55 50L62 72%22 stroke=%22%233b8be8%22/%3E%3Cpath d=%22M62 72L75 24%22 stroke=%22%238b5cf6%22/%3E%3C/g%3E%3C/svg%3E">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0f1117">
 <link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22%3E%3Crect width=%22100%22 height=%22100%22 rx=%2222%22 fill=%22%231b1b2e%22/%3E%3Cg fill=%22none%22 stroke-width=%229%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cpath d=%22M25 24L38 72%22 stroke=%22%23e8505b%22/%3E%3Cpath d=%22M38 72L45 50%22 stroke=%22%23f9b933%22/%3E%3Cpath d=%22M44 52L50 36L56 52%22 stroke=%22%232fb36b%22/%3E%3Cpath d=%22M55 50L62 72%22 stroke=%22%233b8be8%22/%3E%3Cpath d=%22M62 72L75 24%22 stroke=%22%238b5cf6%22/%3E%3C/g%3E%3C/svg%3E">
 <style>
 :root{--accent:#7c5cff;--bg:#0f1117;--panel:#171a23;--panel2:#1f2330;--text:#e8eaf0;--mute:#8a90a2;--line:#2a2f3e}
@@ -372,7 +498,7 @@ async function upsertContact(c){var ex=contactById(c.id);
   await dbPutContact(c);return c}
 
 /* ---------- session ---------- */
-function logout(){clearInterval(S.pruneTimer);clearTimeout(S.wsRetry);var w0=S.ws;S.ws=null;if(w0)try{w0.close()}catch(e){}S.u=S.p=null;S.db=null;S.contacts=[];S.cur=null;localStorage.removeItem('sess');clearInterval(S.timer);go('login')}
+function logout(){pushForget();clearInterval(S.pruneTimer);clearTimeout(S.wsRetry);var w0=S.ws;S.ws=null;if(w0)try{w0.close()}catch(e){}S.u=S.p=null;S.db=null;S.contacts=[];S.cur=null;localStorage.removeItem('sess');clearInterval(S.timer);go('login')}
 async function startSession(u,p,avatar){
   S.u=u;S.p=p;S.me=avatar||null;
   localStorage.setItem('sess',JSON.stringify({u:u,p:p}));
@@ -380,6 +506,44 @@ async function startSession(u,p,avatar){
   await openDB();await loadContacts();
   clearInterval(S.timer);S.timer=setInterval(poll,30000);connectWS();poll();pruneGone().catch(function(){});clearInterval(S.pruneTimer);S.pruneTimer=setInterval(function(){pruneGone().catch(function(){})},300000);
   go('home');
+}
+
+/* ---------- push notifications ---------- */
+var SWREG=null;
+if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').then(function(r){SWREG=r}).catch(function(){});
+function pushSupported(){return 'serviceWorker' in navigator&&'PushManager' in window&&'Notification' in window}
+function isIOS(){return /iphone|ipad|ipod/i.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1)}
+function isStandalone(){return window.matchMedia('(display-mode: standalone)').matches||navigator.standalone===true}
+function b64uBytes(t){t=t.replace(/-/g,'+').replace(/_/g,'/');while(t.length%4)t+='=';return Uint8Array.from(atob(t),function(c){return c.charCodeAt(0)})}
+async function pushSub(){var r=SWREG||await navigator.serviceWorker.ready;return r.pushManager.getSubscription()}
+async function pushEnable(){
+  if(!pushSupported())throw new Error('This browser does not support notifications.');
+  if(isIOS()&&!isStandalone())throw new Error('On iPhone, first add this site to your Home Screen (Share > Add to Home Screen), then open it from there.');
+  var perm=await Notification.requestPermission();
+  if(perm!=='granted')throw new Error('Notifications are blocked. Allow them in your browser settings.');
+  var k=await fetch('/api/vapid').then(function(x){return x.json()});
+  if(!k.key)throw new Error('Push is not configured on the server yet.');
+  var reg=SWREG||await navigator.serviceWorker.ready;
+  var sub=await pushSub();
+  if(!sub)sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:b64uBytes(k.key)});
+  var r=await api('pushsub',{sub:sub.toJSON()});
+  if(!r.ok)throw new Error('Could not save the subscription.');
+}
+async function pushDisable(){
+  var sub=await pushSub();if(!sub)return;
+  await api('pushunsub',{endpoint:sub.endpoint});await sub.unsubscribe();
+}
+function pushForget(){ // on log out: stop this device getting the account's pushes
+  if(!S.u||!pushSupported())return;
+  var u=S.u,p=S.p;
+  pushSub().then(function(sub){if(!sub)return;
+    fetch('/api/pushunsub',{method:'POST',headers:{'content-type':'application/json','x-u':u,'x-p':p},body:JSON.stringify({endpoint:sub.endpoint})}).catch(function(){});
+    return sub.unsubscribe()}).catch(function(){});
+}
+function localNotify(m,c){ // tab open but hidden: the socket is live so the server sends no push
+  if(!document.hidden||!pushSupported()||Notification.permission!=='granted'||!SWREG)return;
+  var group=c&&c.type==='group';
+  SWREG.showNotification(group?c.name:m.from,{body:group?m.from+': '+m.text:m.text,tag:m.chat,renotify:true,icon:'/icon.svg'}).catch(function(){});
 }
 
 /* ---------- navigation ---------- */
@@ -493,6 +657,21 @@ views.settings=function(){
     S.p=a;localStorage.setItem('sess',JSON.stringify({u:S.u,p:a}));
     perr.className='err ok';perr.textContent='Password changed.';
   }
+  var nst=h('div',{class:'small',style:'color:var(--mute)'});
+  var nbtn=h('button',{class:'btn'},'Enable notifications');
+  async function nrefresh(){
+    var on=false;
+    try{on=pushSupported()&&Notification.permission==='granted'&&!!await pushSub()}catch(e){}
+    nbtn.textContent=on?'Turn off notifications':'Enable notifications';nbtn.dataset.on=on?'1':'';
+    nst.textContent=!pushSupported()?'Not supported in this browser.':(isIOS()&&!isStandalone()?'On iPhone, add this site to your Home Screen first.':on?'Notifications are on for this device.':'Get a notification when a message arrives and the app is closed.');
+  }
+  nbtn.onclick=async function(){
+    nbtn.disabled=true;
+    try{if(nbtn.dataset.on){await pushDisable()}else{await pushEnable();toast('Notifications enabled')}}
+    catch(e){toast(e.message||'Failed',3500)}
+    nbtn.disabled=false;nrefresh();
+  };
+  nrefresh();
   async function del(){
     if(!await confirmBox('Delete your account permanently? This cannot be undone.'))return;
     var r=await api('delete',{});if(!r.ok){toast('Failed');return}
@@ -501,6 +680,7 @@ views.settings=function(){
   }
   return h('div',{},backBtn(function(){go('home')}),h('div',{class:'page'},h('h2',{},'Settings'),
     h('div',{class:'sec'},h('h3',{},'Theme colour'),color),
+    h('div',{class:'sec'},h('h3',{},'Notifications'),nst,h('div',{},nbtn)),
     h('div',{class:'sec'},h('h3',{},'Change password'),field('New password','password','np'),field('Retype new password','password','np2'),
       h('div',{},h('button',{class:'btn',onclick:chpw},'Change password')),perr),
     h('div',{class:'sec'},h('h3',{},'Account'),
@@ -643,6 +823,7 @@ function receive(items){
     var keys=[];
     for(var i=0;i<items.length;i++){
       var m=null;try{m=await handle(items[i])}catch(e){}
+      if(m&&m.from.toLowerCase()!==S.u.toLowerCase())localNotify(m,contactById(m.chat));
       keys.push(items[i].k);
       var box=document.getElementById('msgs');
       if(m&&m.chat===S.cur&&box){box.append(bubble(m,contactById(m.chat)));box.scrollTop=box.scrollHeight}
