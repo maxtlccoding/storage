@@ -251,6 +251,28 @@ async function api(req, env, ctx, url) {
       }
       return json({ msg });
     }
+    case 'edit':
+    case 'unsend': { // tell the other side to edit / remove one of MY messages (clients verify the original sender)
+      const to = String(b.to || ''), id = String(b.id || '').slice(0, 60);
+      if (!id || !to) return json({ error: 'bad request' }, 400);
+      const item = { t: p === 'edit' ? 'edit' : 'del', id, from: me.u, to, ts: Date.now() };
+      if (p === 'edit') item.text = String(b.text || '').trim().slice(0, 2000);
+      if (p === 'unsend' && typeof b.fid === 'string' && /^[a-z0-9]{10,40}$/.test(b.fid)) {
+        const f = await env.DB.getWithMetadata('file:' + b.fid, { type: 'stream' });
+        if (f.value) { f.value.cancel().catch(() => {}); if (String((f.metadata || {}).f || '').toLowerCase() === lower) await env.DB.delete('file:' + b.fid); }
+      }
+      if (to.startsWith('g:')) {
+        const g = JSON.parse((await env.DB.get('group:' + to)) || 'null');
+        if (!g || !g.members.some(m => m.toLowerCase() === lower)) return json({ error: 'no such group' }, 404);
+        for (const m of g.members) if (m.toLowerCase() !== lower) await putInbox(env, m.toLowerCase(), item);
+      } else {
+        const t = await getUser(env, to);
+        if (!t) return json({ error: 'no such user' }, 404);
+        item.to = t.u;
+        await putInbox(env, t.u.toLowerCase(), item);
+      }
+      return json({ ok: true });
+    }
     case 'poll': return inbox(env, lower).fetch('http://do/poll');
     case 'ack': {
       const keys = (Array.isArray(b.keys) ? b.keys : []).filter(k => typeof k === 'string');
@@ -453,6 +475,13 @@ button{font:inherit;cursor:pointer}
 .fcard .fs{font-size:12px;opacity:.7}
 .fcard .fa{margin-left:auto;background:#0003;color:inherit;border:0;border-radius:8px;padding:6px 12px}
 .attach{background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:0 12px;font-size:18px}
+.stage{display:none;gap:8px;padding:10px 12px 0;overflow-x:auto;background:var(--panel);border-top:1px solid var(--line)}
+.sthumb{position:relative;flex:none;width:64px;height:64px;border-radius:8px;overflow:hidden;background:var(--panel2);border:1px solid var(--line);display:flex;align-items:center;justify-content:center}
+.sthumb img{width:100%;height:100%;object-fit:cover;display:block}
+.sthumb .sname{font-size:10px;padding:4px;word-break:break-all;text-align:center;max-height:100%;overflow:hidden}
+.sx{position:absolute;top:2px;right:2px;width:20px;height:20px;border-radius:50%;border:0;background:#000b;color:#fff;font-size:11px;line-height:20px;padding:0;text-align:center}
+.mdots{background:none;border:0;color:inherit;opacity:.6;padding:0 0 0 8px;font-size:16px;line-height:1}
+.bubble .tm{display:flex;justify-content:flex-end;align-items:center}
 .bubble .tm{font-size:11px;opacity:.6;margin-top:3px;text-align:right}
 .compose{display:flex;gap:8px;padding:12px;border-top:1px solid var(--line);background:var(--panel)}
 .page{max-width:640px;margin:0 auto;padding:70px 20px 30px}
@@ -533,6 +562,7 @@ function tx(store,mode,fn){return new Promise(function(res,rej){
   t.oncomplete=function(){res(q&&q.result)};t.onerror=function(){rej(t.error)};});}
 var dbPutContact=function(c){return tx('contacts','readwrite',function(s){return s.put(c)})};
 var dbPutMsg=function(m){return tx('messages','readwrite',function(s){return s.put(m)})};
+var dbDelMsg=function(id){return tx('messages','readwrite',function(s){return s.delete(id)})};
 var dbGetMsg=function(id){return tx('messages','readonly',function(s){return s.get(id)})};
 async function dbChat(id){var a=await tx('messages','readonly',function(s){return s.index('chat').getAll(id)});return a.sort(function(x,y){return x.ts-y.ts})}
 function dbDelChat(id){return new Promise(function(res,rej){
@@ -582,7 +612,7 @@ async function upsertContact(c){var ex=contactById(c.id);
 /* ---------- session ---------- */
 function logout(){pushForget();clearInterval(S.pruneTimer);clearTimeout(S.wsRetry);var w0=S.ws;S.ws=null;if(w0)try{w0.close()}catch(e){}S.u=S.p=null;S.db=null;S.contacts=[];S.cur=null;localStorage.removeItem('sess');clearInterval(S.timer);go('login')}
 async function startSession(u,p,avatar){
-  S.u=u;S.p=p;S.me=avatar||null;
+  S.u=u;S.p=p;S.stage={};S.me=avatar||null;
   localStorage.setItem('sess',JSON.stringify({u:u,p:p}));
   document.documentElement.style.setProperty('--accent',localStorage.getItem('accent_'+u.toLowerCase())||'#7c5cff');
   await openDB();await loadContacts();
@@ -828,8 +858,8 @@ function fileEl(m){
     var st=h('div',{class:'fs'},m.gone?'File expired on the server':fmtSize(f.size||0));
     var btn=m.gone?null:h('button',{class:'fa',onclick:async function(){
       btn.disabled=true;btn.textContent='...';
-      try{var b=await fetchFile(f);if(!b){m.gone=true;await dbPutMsg(m);renderPane();return}
-        m.blob=b;await dbPutMsg(m);renderPane()}catch(e){btn.disabled=false;btn.textContent='Retry';toast('Download failed')}}},'Download');
+      try{var b=await fetchFile(f);if(!b){m.gone=true;await dbPutMsg(m);renderMsgs();return}
+        m.blob=b;await dbPutMsg(m);renderMsgs()}catch(e){btn.disabled=false;btn.textContent='Retry';toast('Download failed')}}},'Download');
     return h('div',{class:'fcard'},h('div',{class:'fi'},'\ud83d\udcce'),h('div',{},h('div',{class:'fn'},f.name),st),btn);
   }
   var u=fileUrl(m);
@@ -843,52 +873,138 @@ function bubble(m,c){
   var mine=m.from.toLowerCase()===S.u.toLowerCase(),d=new Date(m.ts);
   return h('div',{class:'mrow '+(mine?'mine':'')},h('div',{class:'bubble'},
     c.type==='group'&&!mine?h('div',{class:'who'},m.from):null,m.file?fileEl(m):null,m.text||null,
-    h('div',{class:'tm'},d.getHours()+':'+String(d.getMinutes()).padStart(2,'0'))));
+    h('div',{class:'tm'},(m.edited?'edited \u00b7 ':'')+d.getHours()+':'+String(d.getMinutes()).padStart(2,'0'),
+      h('button',{class:'mdots',title:'Message options',onclick:function(e){e.stopPropagation();openMsgMenu(e.currentTarget,m,c)}},'\u22ef'))));
+}
+async function renderMsgs(){ // redraw only the messages (keeps the typed text and staged files)
+  var box=document.getElementById('msgs'),c=contactById(S.cur);if(!box||!c)return;
+  var fromBottom=box.scrollHeight-box.scrollTop-box.clientHeight;
+  var list=await dbChat(c.id);
+  if(S.cur!==c.id||document.getElementById('msgs')!==box)return;
+  box.innerHTML='';list.forEach(function(m){box.append(bubble(m,c))});
+  box.scrollTop=box.scrollHeight-box.clientHeight-fromBottom;
+}
+function openMsgMenu(btn,m,c){
+  closeMenus();var r=btn.getBoundingClientRect(),mine=m.from.toLowerCase()===S.u.toLowerCase();
+  var top=r.bottom+4;if(top+130>window.innerHeight)top=Math.max(8,r.top-(mine?130:50));
+  var to=c.type==='group'?c.id:c.name;
+  var items=[];
+  if(mine)items.push(h('button',{onclick:function(){editMsg(m,c,to)}},'Edit'));
+  if(mine)items.push(h('button',{onclick:async function(){
+    if(!await confirmBox('Delete this message for everyone?'))return;
+    var r2=await api('unsend',{to:to,id:m.mid,fid:m.file?m.file.id:undefined});
+    if(!r2.ok&&r2.status!==404){toast(r2.error||'Could not delete',3000);return}
+    if(r2.status===404&&c.type==='user')pruneGone();
+    await dbDelMsg(m.mid);if(FURL[m.mid]){URL.revokeObjectURL(FURL[m.mid]);delete FURL[m.mid]}renderMsgs();
+  }},'Delete for everyone'));
+  items.push(h('button',{onclick:async function(){
+    if(!await confirmBox('Delete this message from this device only?'))return;
+    await dbDelMsg(m.mid);if(FURL[m.mid]){URL.revokeObjectURL(FURL[m.mid]);delete FURL[m.mid]}renderMsgs();
+  }},'Delete for me'));
+  var menu=h('div',{class:'menu',style:'top:'+top+'px;left:'+Math.max(8,Math.min(r.right-170,window.innerWidth-178))+'px;min-width:170px'},items);
+  document.body.append(menu);
+}
+function editMsg(m,c,to){
+  var ov,inp=h('input',{class:'inp',value:m.text||'',maxlength:'2000'});
+  async function save(){
+    var t=inp.value.trim();
+    if(!t&&!m.file){toast('A message cannot be empty');return}
+    if(t===(m.text||'')){ov.close();return}
+    var r=await api('edit',{to:to,id:m.mid,text:t});
+    if(!r.ok){if(r.status===404&&c.type==='user')pruneGone();toast(r.error||'Could not edit',3000);return}
+    m.text=t;m.edited=true;await dbPutMsg(m);ov.close();renderMsgs();
+  }
+  inp.onkeydown=function(e){if(e.key==='Enter')save()};
+  ov=overlay(h('div',{class:'modal'},h('h3',{},'Edit message'),inp,
+    h('div',{class:'row2'},h('button',{class:'btn ghost',onclick:function(){ov.close()}},'Cancel'),h('button',{class:'btn',onclick:save},'Save'))));
+  inp.focus();
 }
 async function renderPane(){
   var pane=document.getElementById('pane');if(!pane)return;pane.innerHTML='';
   var c=contactById(S.cur);
   if(!c){pane.append(h('div',{class:'empty'},'No chat selected'));return}
+  var to=c.type==='group'?c.id:c.name;
   var msgs=h('div',{class:'msgs',id:'msgs'});
   var inp=h('input',{class:'inp',placeholder:c.blocked?'You blocked this chat':'Message',disabled:c.blocked?'disabled':null});
   if(!c.blocked)inp.removeAttribute('disabled');
-  async function send(){
-    var t=inp.value.trim();if(!t||c.blocked)return;inp.value='';
-    var r=await api('send',{to:c.type==='group'?c.id:c.name,text:t});
-    if(!r.ok){if(r.status===404&&c.type==='user'){toast('This user no longer exists');pruneGone();return}toast(r.error||'Send failed');inp.value=t;return}
-    var m={mid:r.msg.id,chat:c.id,from:S.u,text:t,ts:r.msg.ts};
-    await dbPutMsg(m);c.last=m.ts;dbPutContact(c);renderList();
-    msgs.append(bubble(m,c));msgs.scrollTop=msgs.scrollHeight;
+  S.stage=S.stage||{};
+  var staged=S.stage[c.id]||(S.stage[c.id]=[]);       // files picked but not sent yet
+  var stage=h('div',{class:'stage'}),turls=[],busy=false;
+  function drawStage(){
+    turls.forEach(function(u){URL.revokeObjectURL(u)});turls=[];stage.innerHTML='';
+    stage.style.display=staged.length?'flex':'none';
+    staged.forEach(function(f){
+      var th=h('div',{class:'thumb sthumb',title:f.name});
+      if(/^image\//.test(f.type)){var u=URL.createObjectURL(f);turls.push(u);th.append(h('img',{src:u,alt:f.name}))}
+      else th.append(h('div',{class:'sname'},'\ud83d\udcc4 '+f.name));
+      th.append(h('button',{class:'sx',title:'Remove',onclick:function(){var i=staged.indexOf(f);if(i>-1)staged.splice(i,1);drawStage()}},'\u2715'));
+      stage.append(th);
+    });
   }
-  inp.onkeydown=function(e){if(e.key==='Enter')send()};
-  var pick=h('input',{type:'file',multiple:'multiple',style:'display:none'});
-  async function sendFile(f){
-    if(f.size>10*1048576){toast(f.name+' is larger than 10 MB');return}
-    if(!f.size){toast(f.name+' is empty');return}
-    var to=c.type==='group'?c.id:c.name;
+  function addFiles(list){
+    Array.from(list).forEach(function(f){
+      if(!f.size){toast(f.name+' is empty');return}
+      if(f.size>10*1048576){toast(f.name+' is larger than 10 MB');return}
+      if(staged.length>=10){toast('You can attach up to 10 files at once');return}
+      staged.push(f);
+    });
+    drawStage();
+  }
+  function clearToasts(){document.querySelectorAll('.toast').forEach(function(x){x.remove()})}
+  async function sendFile(f,cap){ // true when sent
     toast('Sending '+f.name+'...',60000);
-    var cap=inp.value.trim();inp.value='';
     try{
       var up=await fetch('/api/upload?to='+encodeURIComponent(to)+'&name='+encodeURIComponent(f.name)+'&type='+encodeURIComponent(f.type||'application/octet-stream'),
         {method:'POST',headers:{'x-u':S.u,'x-p':S.p},body:f});
       var uj=await up.json().catch(function(){return {}});
-      if(!up.ok){document.querySelectorAll('.toast').forEach(function(x){x.remove()});toast(uj.error||'Upload failed',3500);inp.value=cap;return}
+      if(!up.ok){clearToasts();if(up.status===404&&c.type==='user')pruneGone();toast(uj.error||'Upload failed',3500);return false}
       var r=await api('send',{to:to,text:cap,file:uj.file});
-      document.querySelectorAll('.toast').forEach(function(x){x.remove()});
-      if(!r.ok){toast(r.error||'Send failed',3500);inp.value=cap;return}
+      clearToasts();
+      if(!r.ok){toast(r.error||'Send failed',3500);return false}
       var m={mid:r.msg.id,chat:c.id,from:S.u,text:cap,ts:r.msg.ts,file:uj.file,blob:f.slice(0,f.size,uj.file.type)};
       await dbPutMsg(m);c.last=m.ts;dbPutContact(c);renderList();
-      msgs.append(bubble(m,c));msgs.scrollTop=msgs.scrollHeight;
-    }catch(e){document.querySelectorAll('.toast').forEach(function(x){x.remove()});toast('Could not send file',3500);inp.value=cap}
+      var box=document.getElementById('msgs');if(box&&S.cur===c.id){box.append(bubble(m,c));box.scrollTop=box.scrollHeight}
+      return true;
+    }catch(e){clearToasts();toast('Could not send file',3500);return false}
   }
-  pick.onchange=async function(){var fs=Array.from(pick.files);pick.value='';for(var i=0;i<fs.length;i++)await sendFile(fs[i])};
+  async function send(){
+    if(busy||c.blocked)return;
+    var t=inp.value.trim();
+    if(!staged.length){
+      if(!t)return;inp.value='';busy=true;
+      try{
+        var r=await api('send',{to:to,text:t});
+        if(!r.ok){if(r.status===404&&c.type==='user'){toast('This user no longer exists');pruneGone();return}toast(r.error||'Send failed');inp.value=t;return}
+        var m={mid:r.msg.id,chat:c.id,from:S.u,text:t,ts:r.msg.ts};
+        await dbPutMsg(m);c.last=m.ts;dbPutContact(c);renderList();
+        var box=document.getElementById('msgs');if(box&&S.cur===c.id){box.append(bubble(m,c));box.scrollTop=box.scrollHeight}
+      }finally{busy=false}
+      return;
+    }
+    busy=true;sendBtn.disabled=true;var cap=t;inp.value='';
+    try{
+      while(staged.length){
+        var ok=await sendFile(staged[0],cap);
+        if(!ok){if(cap)inp.value=cap;break}
+        cap='';staged.shift();drawStage();
+      }
+    }finally{busy=false;sendBtn.disabled=!!c.blocked}
+  }
+  inp.onkeydown=function(e){if(e.key==='Enter')send()};
+  inp.onpaste=function(e){var fl=(e.clipboardData&&e.clipboardData.files)||[];if(fl.length){e.preventDefault();addFiles(fl)}};
+  pane.ondragover=function(e){e.preventDefault()};
+  pane.ondrop=function(e){if(e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files.length){e.preventDefault();if(!c.blocked)addFiles(e.dataTransfer.files)}};
+  var pick=h('input',{type:'file',multiple:'multiple',style:'display:none'});
+  pick.onchange=function(){var fs=Array.from(pick.files);pick.value='';addFiles(fs)};
   var attach=h('button',{class:'attach',title:'Attach a file',disabled:c.blocked?'disabled':null,onclick:function(){pick.click()}},'\ud83d\udcce');
+  var sendBtn=h('button',{class:'btn',onclick:send,disabled:c.blocked?'disabled':null},'Send');
   var head=h('div',{class:'chead'},
     h('button',{class:'btn ghost backm',onclick:function(){S.cur=null;document.getElementById('split').classList.remove('chat-open');renderList();renderPane()}},'\u2190'),
     c.type==='group'?h('div',{class:'gav'},c.name.slice(0,1).toUpperCase()):avImg(c.name),
     h('strong',{},c.name),c.type==='group'?h('span',{class:'hint'},(c.members||[]).join(', ')):null);
-  pane.append(head,msgs,h('div',{class:'compose'},attach,pick,inp,h('button',{class:'btn',onclick:send,disabled:c.blocked?'disabled':null},'Send')));
-  (await dbChat(c.id)).forEach(function(m){msgs.append(bubble(m,c))});
+  pane.append(head,msgs,stage,h('div',{class:'compose'},attach,pick,inp,sendBtn));
+  drawStage();
+  await renderMsgs();
   msgs.scrollTop=msgs.scrollHeight;
 }
 
@@ -938,6 +1054,14 @@ function openFind(){
 /* ---------- incoming messages ---------- */
 async function handle(it){
   if(it.t==='group'){await upsertContact({id:it.id,name:it.name,type:'group',members:it.members});return null}
+  if(it.t==='edit'||it.t==='del'){ // only the original sender may change a message
+    var cid=it.to.indexOf('g:')===0?it.to:it.from.toLowerCase();
+    var om=await dbGetMsg(it.id);
+    if(!om||om.chat!==cid||om.from.toLowerCase()!==it.from.toLowerCase())return null;
+    if(it.t==='edit'){if(!it.text&&!om.file)return null;om.text=String(it.text||'');om.edited=true;await dbPutMsg(om)}
+    else{await dbDelMsg(it.id);if(FURL[it.id]){URL.revokeObjectURL(FURL[it.id]);delete FURL[it.id]}}
+    S.dirty=true;return null;
+  }
   if(it.t!=='msg')return null;
   var group=it.to.indexOf('g:')===0,id=group?it.to:it.from.toLowerCase();
   var c=contactById(id);
@@ -966,6 +1090,7 @@ function receive(items){
     if(!keys.length)return;
     if(S.ws&&S.ws.readyState===1)S.ws.send(JSON.stringify({ack:keys}));else await api('ack',{keys:keys});
     renderList();
+    if(S.dirty){S.dirty=false;renderMsgs()}
   }).catch(function(){});
 }
 function connectWS(){
