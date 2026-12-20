@@ -273,6 +273,35 @@ async function api(req, env, ctx, url) {
       }
       return json({ ok: true });
     }
+    case 'ice': { // STUN always; TURN relay too when Cloudflare TURN secrets are configured
+      let iceServers = [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
+      if (env.TURN_KEY_ID && env.TURN_KEY_API_TOKEN) {
+        try {
+          const r = await fetch('https://rtc.live.cloudflare.com/v1/turn/keys/' + env.TURN_KEY_ID + '/credentials/generate-ice-servers', {
+            method: 'POST', headers: { authorization: 'Bearer ' + env.TURN_KEY_API_TOKEN, 'content-type': 'application/json' }, body: JSON.stringify({ ttl: 86400 })
+          });
+          if (r.ok) {
+            const j = await r.json();
+            const l = Array.isArray(j.iceServers) ? j.iceServers : (j.iceServers ? [j.iceServers] : []);
+            if (l.length) iceServers = l;
+          }
+        } catch (e) {}
+      }
+      return json({ iceServers });
+    }
+    case 'signal': { // 1:1 call signalling (offer / answer / ice / end / decline / busy). Never for groups.
+      const to = String(b.to || ''), kind = String(b.kind || ''), cid = String(b.cid || '').slice(0, 40);
+      if (to.startsWith('g:') || !cid || !['offer', 'answer', 'ice', 'end', 'decline', 'busy'].includes(kind)) return json({ error: 'bad request' }, 400);
+      const data = b.data == null ? null : b.data;
+      if (JSON.stringify(data).length > 30000) return json({ error: 'too large' }, 413);
+      const t = await getUser(env, to);
+      if (!t) return json({ error: 'no such user' }, 404);
+      if (t.u.toLowerCase() === lower) return json({ error: 'bad request' }, 400);
+      const r = await putInbox(env, t.u.toLowerCase(), { t: 'call', ck: kind, cid, from: me.u, to: t.u, data, ts: Date.now() });
+      if (kind === 'offer' && r.headers.get('x-offline') === '1')
+        ctx.waitUntil(sendPush(env, t.u.toLowerCase(), { title: 'Incoming ' + (data && data.video ? 'video ' : '') + 'call', body: me.u + ' is calling you', tag: 'call-' + lower, call: true }));
+      return json({ ok: true });
+    }
     case 'poll': return inbox(env, lower).fetch('http://do/poll');
     case 'ack': {
       const keys = (Array.isArray(b.keys) ? b.keys : []).filter(k => typeof k === 'string');
@@ -386,7 +415,7 @@ self.addEventListener('push', e => {
     const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     if (wins.some(w => w.visibilityState === 'visible')) return;
     await self.registration.showNotification(d.title || 'New message', {
-      body: d.body || '', tag: d.tag || 'chat', renotify: true, icon: '/icon.svg', badge: '/icon.svg'
+      body: d.body || '', tag: d.tag || 'chat', renotify: true, requireInteraction: !!d.call, icon: '/icon.svg', badge: '/icon.svg'
     });
   })());
 });
@@ -481,6 +510,21 @@ button{font:inherit;cursor:pointer}
 .sthumb .sname{font-size:10px;padding:4px;word-break:break-all;text-align:center;max-height:100%;overflow:hidden}
 .sx{position:absolute;top:2px;right:2px;width:20px;height:20px;border-radius:50%;border:0;background:#000b;color:#fff;font-size:11px;line-height:20px;padding:0;text-align:center}
 .mdots{background:none;border:0;color:inherit;opacity:.6;padding:0 0 0 8px;font-size:16px;line-height:1}
+.callbtns{margin-left:auto;display:flex;gap:6px}
+.callbtns .btn{padding:6px 12px}
+.sysrow{display:flex;justify-content:center}
+.sysmsg{font-size:12px;color:var(--mute);background:var(--panel2);padding:4px 12px;border-radius:12px}
+.callui{position:fixed;inset:0;z-index:200;background:#0b0d13;color:#fff;display:flex;align-items:center;justify-content:center}
+.cremote{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#000}
+.cremote.audio{display:none}
+.clocal{position:absolute;right:14px;top:14px;width:110px;border-radius:10px;border:2px solid #fff3;background:#000;z-index:3;transform:scaleX(-1)}
+.cinfo{position:relative;z-index:2;text-align:center;display:flex;flex-direction:column;align-items:center;gap:8px;text-shadow:0 1px 6px #000a}
+.cinfo .av{width:96px;height:96px}
+.cname{font-size:24px;font-weight:700}
+.cstat{opacity:.85}
+.cbtns{position:absolute;bottom:40px;left:0;right:0;display:flex;justify-content:center;gap:18px;z-index:3}
+.cb{width:62px;height:62px;border-radius:50%;border:0;font-size:24px;color:#fff;background:#ffffff2e}
+.cb.red{background:#d93025}.cb.green{background:#1e9e4a}.cb.off{background:#fff;color:#000}
 .bubble .tm{display:flex;justify-content:flex-end;align-items:center}
 .bubble .tm{font-size:11px;opacity:.6;margin-top:3px;text-align:right}
 .compose{display:flex;gap:8px;padding:12px;border-top:1px solid var(--line);background:var(--panel)}
@@ -610,7 +654,7 @@ async function upsertContact(c){var ex=contactById(c.id);
   await dbPutContact(c);return c}
 
 /* ---------- session ---------- */
-function logout(){pushForget();clearInterval(S.pruneTimer);clearTimeout(S.wsRetry);var w0=S.ws;S.ws=null;if(w0)try{w0.close()}catch(e){}S.u=S.p=null;S.db=null;S.contacts=[];S.cur=null;localStorage.removeItem('sess');clearInterval(S.timer);go('login')}
+function logout(){if(S.call)endCall('end',null);pushForget();clearInterval(S.pruneTimer);clearTimeout(S.wsRetry);var w0=S.ws;S.ws=null;if(w0)try{w0.close()}catch(e){}S.u=S.p=null;S.db=null;S.contacts=[];S.cur=null;localStorage.removeItem('sess');clearInterval(S.timer);go('login')}
 async function startSession(u,p,avatar){
   S.u=u;S.p=p;S.stage={};S.me=avatar||null;
   localStorage.setItem('sess',JSON.stringify({u:u,p:p}));
@@ -657,6 +701,141 @@ function localNotify(m,c){ // tab open but hidden: the socket is live so the ser
   var group=c&&c.type==='group';
   var tx=m.text||(m.file?'\ud83d\udcce '+m.file.name:'');
   SWREG.showNotification(group?c.name:m.from,{body:group?m.from+': '+tx:tx,tag:m.chat,renotify:true,icon:'/icon.svg'}).catch(function(){});
+}
+
+/* ---------- calls: 1:1 WebRTC, signalling relayed through the inbox ---------- */
+function noop(){}
+function fmtDur(s){return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')}
+function callSig(cl,kind,data){return api('signal',{to:cl.peer,kind:kind,cid:cl.id,data:data==null?null:data}).catch(noop)}
+async function logCall(peer,from,text,ts){ // a centred line in the chat, e.g. "Missed call"
+  var id=peer.toLowerCase(),c=contactById(id)||await upsertContact({id:id,name:peer,type:'user'});
+  var m={mid:'call-'+ts+'-'+Math.random().toString(36).slice(2,8),chat:id,from:from,text:text,ts:ts,sys:true};
+  await dbPutMsg(m);if(!c.last||ts>c.last)c.last=ts;await dbPutContact(c);renderList();if(S.cur===id)renderMsgs();
+}
+async function getIce(){var r=await api('ice');return(r.iceServers&&r.iceServers.length)?r.iceServers:[{urls:'stun:stun.l.google.com:19302'}]}
+function ringStart(){
+  ringStop();
+  try{var AC=window.AudioContext||window.webkitAudioContext,ctx=new AC();S.ringCtx=ctx;
+    var beep=function(){var o=ctx.createOscillator(),g=ctx.createGain();o.frequency.value=440;g.gain.value=.15;o.connect(g);g.connect(ctx.destination);o.start();o.stop(ctx.currentTime+.4)};
+    beep();S.ringT=setInterval(beep,1500)}catch(e){}
+  if(navigator.vibrate)navigator.vibrate([400,200,400,200,400]);
+}
+function ringStop(){clearInterval(S.ringT);if(S.ringCtx){try{S.ringCtx.close()}catch(e){}S.ringCtx=null}if(navigator.vibrate)navigator.vibrate(0)}
+function cbtn(icon,cls,title,fn){return h('button',{class:'cb '+cls,title:title,onclick:fn},icon)}
+function callUI(){
+  var cl=S.call;
+  var rv=h('video',{class:'cremote'+(cl.video?'':' audio'),autoplay:'autoplay',playsinline:'playsinline'});
+  var lv=h('video',{class:'clocal',autoplay:'autoplay',playsinline:'playsinline'});lv.muted=true;
+  var st=h('div',{class:'cstat'}),btns=h('div',{class:'cbtns'});
+  var root=h('div',{class:'callui'},rv,cl.video?lv:null,h('div',{class:'cinfo'},avImg(cl.peer),h('div',{class:'cname'},cl.peer),st),btns);
+  document.body.append(root);cl.ui={root:root,rv:rv,lv:lv,st:st,btns:btns};drawCall();
+}
+function drawCall(){
+  var cl=S.call;if(!cl||!cl.ui)return;var u=cl.ui;clearInterval(cl.tick);
+  function label(){return cl.state==='connected'?fmtDur(Math.round((Date.now()-cl.t0)/1000)):cl.state==='calling'?'Calling\u2026':cl.state==='ringing'?'Incoming '+(cl.video?'video':'voice')+' call':'Connecting\u2026'}
+  u.st.textContent=label();
+  if(cl.state==='connected')cl.tick=setInterval(function(){u.st.textContent=label()},1000);
+  u.btns.innerHTML='';
+  if(cl.state==='ringing'){
+    u.btns.append(cbtn('\ud83d\udcf5','red','Decline',function(){endCall('decline','Declined call')}),cbtn('\ud83d\udcde','green','Accept',acceptCall));
+  }else{
+    u.btns.append(cbtn(cl.muted?'\ud83d\udd07':'\ud83c\udfa4',cl.muted?'off':'','Mute',function(){
+      cl.muted=!cl.muted;if(cl.local)cl.local.getAudioTracks().forEach(function(t){t.enabled=!cl.muted});drawCall()}));
+    if(cl.video)u.btns.append(cbtn('\ud83d\udcf7',cl.camoff?'off':'','Camera',function(){
+      cl.camoff=!cl.camoff;if(cl.local)cl.local.getVideoTracks().forEach(function(t){t.enabled=!cl.camoff});drawCall()}));
+    u.btns.append(cbtn('\ud83d\udcf5','red','End',function(){endCall('end',cl.dir==='out'?'Cancelled call':null)}));
+  }
+}
+function flushIce(cl){var q=cl.pending||[];cl.pending=[];q.forEach(function(c){cl.pc.addIceCandidate(c).catch(noop)})}
+async function makePC(cl,wantVideo){
+  var stream;
+  try{stream=await navigator.mediaDevices.getUserMedia({audio:true,video:wantVideo?{facingMode:'user'}:false})}
+  catch(e){if(!wantVideo)throw e;stream=await navigator.mediaDevices.getUserMedia({audio:true,video:false})} // no camera: audio only
+  if(S.call!==cl){stream.getTracks().forEach(function(t){t.stop()});throw new Error('ended')}
+  cl.local=stream;if(cl.ui&&cl.ui.lv)cl.ui.lv.srcObject=stream;
+  var pc=new RTCPeerConnection({iceServers:await getIce()});cl.pc=pc;cl.outIce=[];cl.sigReady=false;
+  stream.getTracks().forEach(function(t){pc.addTrack(t,stream)});
+  pc.onicecandidate=function(e){if(!e.candidate)return;var c=e.candidate.toJSON();if(cl.sigReady)callSig(cl,'ice',c);else cl.outIce.push(c)};
+  pc.ontrack=function(e){cl.remote=e.streams[0];if(cl.ui){cl.ui.rv.srcObject=cl.remote;var pl=cl.ui.rv.play&&cl.ui.rv.play();if(pl&&pl.catch)pl.catch(noop)}};
+  pc.onconnectionstatechange=function(){
+    var st=pc.connectionState;
+    if(st==='connected'&&cl.state!=='connected'){cl.state='connected';cl.t0=Date.now();clearTimeout(cl.ring);drawCall()}
+    if(st==='failed'&&S.call===cl)endCall('end','Call failed');
+    if(st==='disconnected'){clearTimeout(cl.dc);cl.dc=setTimeout(function(){if(S.call===cl&&pc.connectionState==='disconnected')endCall('end','Connection lost')},8000)}
+  };
+  return pc;
+}
+function sigReady(cl){cl.sigReady=true;(cl.outIce||[]).forEach(function(c){callSig(cl,'ice',c)});cl.outIce=[]} // candidates go out only after the offer/answer
+async function startCall(c,video){
+  if(S.call){toast('You are already in a call');return}
+  if(!(navigator.mediaDevices&&window.RTCPeerConnection)){toast('Calls are not supported in this browser',3500);return}
+  var cl=S.call={id:Math.random().toString(36).slice(2,12),peer:c.name,dir:'out',video:video,state:'calling',pending:[]};
+  callUI();
+  try{
+    var pc=await makePC(cl,video);
+    var off=await pc.createOffer();await pc.setLocalDescription(off);
+    var r=await api('signal',{to:cl.peer,kind:'offer',cid:cl.id,data:{sdp:pc.localDescription.toJSON(),video:video}});
+    if(!r.ok){toast(r.status===404?'This user no longer exists':(r.error||'Could not call'),3000);if(r.status===404)pruneGone();cleanupCall(cl);return}
+    sigReady(cl);
+    cl.ring=setTimeout(function(){if(S.call===cl&&cl.state==='calling')endCall('end','No answer')},45000);
+  }catch(e){
+    if(S.call===cl){toast(e&&e.name==='NotAllowedError'?'Allow microphone access to make calls':e&&e.name==='NotFoundError'?'No microphone found':'Could not start the call',3500);cleanupCall(cl)}
+  }
+}
+async function acceptCall(){
+  var cl=S.call;if(!cl||cl.state!=='ringing')return;
+  ringStop();clearTimeout(cl.ring);cl.state='connecting';drawCall();
+  try{
+    var pc=await makePC(cl,cl.video);
+    await pc.setRemoteDescription(cl.offer);flushIce(cl);
+    var ans=await pc.createAnswer();await pc.setLocalDescription(ans);
+    await callSig(cl,'answer',pc.localDescription.toJSON());sigReady(cl);
+  }catch(e){
+    if(S.call===cl){toast(e&&e.name==='NotAllowedError'?'Allow microphone access to answer calls':'Could not start the call',3500);endCall('end','Call failed')}
+  }
+}
+function cleanupCall(cl){
+  clearTimeout(cl.ring);clearTimeout(cl.dc);clearInterval(cl.tick);ringStop();
+  if(cl.local)cl.local.getTracks().forEach(function(t){t.stop()});
+  if(cl.pc)try{cl.pc.close()}catch(e){}
+  if(cl.ui)cl.ui.root.remove();
+  if(S.call===cl)S.call=null;
+}
+function endCall(sigKind,logText){
+  var cl=S.call;if(!cl||cl.ending)return;cl.ending=true;
+  if(sigKind)callSig(cl,sigKind,null);
+  var txt=cl.t0?((cl.dir==='out'?'Outgoing ':'Incoming ')+(cl.video?'video':'voice')+' call \u00b7 '+fmtDur(Math.round((Date.now()-cl.t0)/1000))):logText;
+  var peer=cl.peer,dir=cl.dir;cleanupCall(cl);
+  if(txt&&S.u)logCall(peer,dir==='out'?S.u:peer,txt,Date.now()).catch(noop);
+}
+async function handleCall(it){
+  var kind=it.ck;
+  if(kind==='offer'){
+    var pc0=contactById(it.from.toLowerCase());if(pc0&&pc0.blocked)return;
+    if(Date.now()-it.ts>60000){await logCall(it.from,it.from,'Missed call',it.ts);return} // came in while we were offline
+    if(S.call){if(S.call.id!==it.cid)api('signal',{to:it.from,kind:'busy',cid:it.cid,data:null}).catch(noop);return}
+    var cl=S.call={id:it.cid,peer:it.from,dir:'in',video:!!(it.data&&it.data.video),state:'ringing',offer:it.data&&it.data.sdp,pending:[]};
+    callUI();ringStart();
+    if(document.hidden&&SWREG&&window.Notification&&Notification.permission==='granted')
+      SWREG.showNotification('Incoming call',{body:it.from+' is calling you',tag:'call',requireInteraction:true,icon:'/icon.svg'}).catch(noop);
+    cl.ring=setTimeout(function(){if(S.call===cl&&cl.state==='ringing')endCall(null,'Missed call')},45000);
+    return;
+  }
+  var c2=S.call;
+  if(!c2||c2.id!==it.cid||c2.peer.toLowerCase()!==it.from.toLowerCase()||Date.now()-it.ts>60000)return;
+  if(kind==='answer'){
+    if(c2.dir!=='out'||!c2.pc||c2.pc.remoteDescription)return;
+    await c2.pc.setRemoteDescription(it.data);flushIce(c2);
+    if(c2.state==='calling'){c2.state='connecting';clearTimeout(c2.ring);drawCall()}
+  }else if(kind==='ice'){
+    if(c2.pc&&c2.pc.remoteDescription)c2.pc.addIceCandidate(it.data).catch(noop);else c2.pending.push(it.data);
+  }else if(kind==='end'){
+    endCall(null,c2.state==='ringing'?'Missed call':null);
+  }else if(kind==='decline'){
+    toast(c2.peer+' declined the call',3000);endCall(null,'Declined');
+  }else if(kind==='busy'){
+    toast(c2.peer+' is busy',3000);endCall(null,'Busy');
+  }
 }
 
 /* ---------- navigation ---------- */
@@ -870,6 +1049,7 @@ function fileEl(m){
     h('a',{class:'fa',href:u,download:f.name},'Save'));
 }
 function bubble(m,c){
+  if(m.sys){var sd=new Date(m.ts);return h('div',{class:'sysrow'},h('div',{class:'sysmsg'},m.text+' \u00b7 '+sd.getHours()+':'+String(sd.getMinutes()).padStart(2,'0')))}
   var mine=m.from.toLowerCase()===S.u.toLowerCase(),d=new Date(m.ts);
   return h('div',{class:'mrow '+(mine?'mine':'')},h('div',{class:'bubble'},
     c.type==='group'&&!mine?h('div',{class:'who'},m.from):null,m.file?fileEl(m):null,m.text||null,
@@ -1001,7 +1181,10 @@ async function renderPane(){
   var head=h('div',{class:'chead'},
     h('button',{class:'btn ghost backm',onclick:function(){S.cur=null;document.getElementById('split').classList.remove('chat-open');renderList();renderPane()}},'\u2190'),
     c.type==='group'?h('div',{class:'gav'},c.name.slice(0,1).toUpperCase()):avImg(c.name),
-    h('strong',{},c.name),c.type==='group'?h('span',{class:'hint'},(c.members||[]).join(', ')):null);
+    h('strong',{},c.name),c.type==='group'?h('span',{class:'hint'},(c.members||[]).join(', ')):null,
+    c.type==='user'&&!c.blocked?h('span',{class:'callbtns'},
+      h('button',{class:'btn ghost',title:'Voice call',onclick:function(){startCall(c,false)}},'\ud83d\udcde'),
+      h('button',{class:'btn ghost',title:'Video call',onclick:function(){startCall(c,true)}},'\ud83c\udfa5')):null);
   pane.append(head,msgs,stage,h('div',{class:'compose'},attach,pick,inp,sendBtn));
   drawStage();
   await renderMsgs();
@@ -1054,6 +1237,7 @@ function openFind(){
 /* ---------- incoming messages ---------- */
 async function handle(it){
   if(it.t==='group'){await upsertContact({id:it.id,name:it.name,type:'group',members:it.members});return null}
+  if(it.t==='call'){S.callChain=(S.callChain||Promise.resolve()).then(function(){return handleCall(it)}).catch(function(){});return null}
   if(it.t==='edit'||it.t==='del'){ // only the original sender may change a message
     var cid=it.to.indexOf('g:')===0?it.to:it.from.toLowerCase();
     var om=await dbGetMsg(it.id);
