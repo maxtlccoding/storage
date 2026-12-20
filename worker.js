@@ -533,6 +533,11 @@ button{font:inherit;cursor:pointer}
 .cbtns{position:absolute;bottom:40px;left:0;right:0;display:flex;justify-content:center;gap:18px;z-index:3}
 .cb{width:62px;height:62px;border-radius:50%;border:0;font-size:24px;color:#fff;background:#ffffff2e}
 .cb.red{background:#d93025}.cb.green{background:#1e9e4a}.cb.off{background:#fff;color:#000}
+.avview{position:relative;display:flex;flex-direction:column;align-items:center;gap:12px;max-width:96vw;max-height:94vh;cursor:zoom-out}
+.avbig{max-width:96vw;max-height:80vh;object-fit:contain;border-radius:12px;background:var(--panel)}
+.avcap{color:#fff;font-weight:600;text-shadow:0 1px 6px #000}
+.avclose{position:fixed;top:14px;right:14px;width:42px;height:42px;border-radius:50%;border:0;background:#ffffff33;color:#fff;font-size:18px}
+.zoomav{cursor:zoom-in}
 .bubble .tm{display:flex;justify-content:flex-end;align-items:center}
 .bubble .tm{font-size:11px;opacity:.6;margin-top:3px;text-align:right}
 .compose{display:flex;gap:8px;padding:12px;border-top:1px solid var(--line);background:var(--panel)}
@@ -556,6 +561,13 @@ button{font:inherit;cursor:pointer}
 var NAME_RE=/^[A-Za-z0-9@#$_+-]{5,}$/;
 var RULE='At least 5 characters. Only letters, numbers and @ # $ _ - + are allowed.';
 var DONUT='data:image/svg+xml;utf8,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200"><rect width="200" height="200" fill="#252a3a"/><circle cx="100" cy="100" r="74" fill="#d99a52"/><circle cx="100" cy="100" r="66" fill="#f58cb4"/><circle cx="100" cy="100" r="24" fill="#252a3a"/><g fill="#fff"><rect x="60" y="62" width="14" height="5" rx="2.5" transform="rotate(30 67 64)"/><rect x="118" y="48" width="14" height="5" rx="2.5" transform="rotate(-40 125 50)"/><rect x="140" y="95" width="14" height="5" rx="2.5" transform="rotate(75 147 97)"/><rect x="118" y="138" width="14" height="5" rx="2.5" transform="rotate(20 125 140)"/><rect x="62" y="130" width="14" height="5" rx="2.5" transform="rotate(-60 69 132)"/><rect x="44" y="96" width="14" height="5" rx="2.5" transform="rotate(10 51 98)"/></g><g fill="#7ad7f0"><rect x="88" y="38" width="12" height="5" rx="2.5" transform="rotate(60 94 40)"/><rect x="90" y="156" width="12" height="5" rx="2.5" transform="rotate(-20 96 158)"/><rect x="146" y="64" width="12" height="5" rx="2.5" transform="rotate(10 152 66)"/></g></svg>');
+// Black and white are not allowed as the theme colour: they make buttons, bubbles and text unreadable.
+function okAccent(hex){
+  var m=/^#([0-9a-f]{6})$/i.exec(hex||'');if(!m)return false;
+  var n=parseInt(m[1],16),f=function(v){v/=255;return v<=.03928?v/12.92:Math.pow((v+.055)/1.055,2.4)};
+  var L=.2126*f((n>>16)&255)+.7152*f((n>>8)&255)+.0722*f(n&255);
+  return L>=.04&&L<=.7;
+}
 var S={u:null,p:null,db:null,contacts:[],cur:null,q:'',me:null};
 var $app=document.getElementById('app');
 
@@ -597,6 +609,19 @@ function loadAv(name){
   if(!avCache[k])avCache[k]=api('profile?u='+encodeURIComponent(name),null,true).then(function(r){return r.avatar||null});
   return avCache[k];
 }
+function viewAvatar(name){ // full-size profile picture
+  loadAv(name).then(function(src){
+    var ov,onkey=function(e){if(e.key==='Escape')close()};
+    function close(){document.removeEventListener('keydown',onkey);ov.close()}
+    document.addEventListener('keydown',onkey);
+    ov=overlay(h('div',{class:'avview',onclick:close},
+      h('button',{class:'avclose',title:'Close',onclick:close},'\u2715'),
+      h('img',{class:'avbig',src:src||DONUT,alt:name}),
+      h('div',{class:'avcap'},name+(src?'':' \u00b7 no profile picture yet'))));
+  }).catch(function(){toast('Could not load the picture')});
+}
+function zoomAv(name){var i=avImg(name);i.classList.add('zoomav');i.title='View profile picture';
+  i.addEventListener('click',function(e){e.stopPropagation();viewAvatar(name)});return i}
 function avImg(name,cls){
   var i=h('img',{class:cls||'av',src:DONUT});
   loadAv(name).then(function(s){if(s)i.src=s});
@@ -684,7 +709,9 @@ function logout(){if(S.call)endCall('end',null);clearInterval(S.purgeTimer);push
 async function startSession(u,p,avatar){
   S.u=u;S.p=p;S.stage={};S.me=avatar||null;
   localStorage.setItem('sess',JSON.stringify({u:u,p:p}));
-  document.documentElement.style.setProperty('--accent',localStorage.getItem('accent_'+u.toLowerCase())||'#7c5cff');
+  var acc=localStorage.getItem('accent_'+u.toLowerCase());
+  if(acc&&!okAccent(acc)){localStorage.removeItem('accent_'+u.toLowerCase());acc=null}
+  document.documentElement.style.setProperty('--accent',acc||'#7c5cff');
   await openDB();await loadContacts();
   clearInterval(S.timer);S.timer=setInterval(poll,30000);connectWS();poll();pruneGone().catch(function(){});purgeOld().catch(function(){});clearInterval(S.purgeTimer);S.purgeTimer=setInterval(function(){purgeOld().catch(function(){})},600000);clearInterval(S.pruneTimer);S.pruneTimer=setInterval(function(){pruneGone().catch(function(){})},300000);
   go('home');
@@ -962,9 +989,14 @@ views.change=function(){
 
 /* ---------- settings ---------- */
 views.settings=function(){
-  var color=h('input',{type:'color',value:localStorage.getItem('accent_'+S.u.toLowerCase())||'#7c5cff'});
-  color.oninput=function(){document.documentElement.style.setProperty('--accent',color.value);
-    localStorage.setItem('accent_'+S.u.toLowerCase(),color.value)};
+  var last=localStorage.getItem('accent_'+S.u.toLowerCase());if(!okAccent(last))last='#7c5cff';
+  var color=h('input',{type:'color',value:last});
+  var cnote=h('div',{class:'small',style:'color:#ff6b6b;min-height:18px;margin-top:6px'});
+  color.oninput=function(){
+    if(!okAccent(color.value)){cnote.textContent='Black and white themes are not available. Pick another colour.';return}
+    cnote.textContent='';last=color.value;document.documentElement.style.setProperty('--accent',last);
+    localStorage.setItem('accent_'+S.u.toLowerCase(),last)};
+  color.onchange=function(){if(!okAccent(color.value)){color.value=last;toast('Black and white themes are not available')}else cnote.textContent=''};
   var perr=h('div',{class:'err'});
   async function chpw(){
     var a=val('np'),b=val('np2');
@@ -997,7 +1029,7 @@ views.settings=function(){
     localStorage.removeItem('accent_'+S.u.toLowerCase());logout();toast('Account deleted');
   }
   return h('div',{},backBtn(function(){go('home')}),h('div',{class:'page'},h('h2',{},'Settings'),
-    h('div',{class:'sec'},h('h3',{},'Theme colour'),color),
+    h('div',{class:'sec'},h('h3',{},'Theme colour'),color,cnote),
     h('div',{class:'sec'},h('h3',{},'Notifications'),nst,h('div',{},nbtn)),
     h('div',{class:'sec'},h('h3',{},'Privacy'),h('div',{class:'small',style:'color:var(--mute)'},'Messages, files and call history are deleted automatically after 7 days.')),
     h('div',{class:'sec'},h('h3',{},'Change password'),field('New password','password','np'),field('Retype new password','password','np2'),
@@ -1035,7 +1067,7 @@ function renderList(){
   var q=S.q.toLowerCase();
   S.contacts.filter(function(c){return c.name.toLowerCase().indexOf(q)>-1})
    .sort(function(a,b){return (b.last||0)-(a.last||0)}).forEach(function(c){
-    var icon=c.type==='group'?h('div',{class:'gav'},c.name.slice(0,1).toUpperCase()):avImg(c.name);
+    var icon=c.type==='group'?h('div',{class:'gav'},c.name.slice(0,1).toUpperCase()):zoomAv(c.name);
     var dots=h('button',{class:'dots',title:'Options',onclick:function(e){e.stopPropagation();openMenu(dots,c)}},'\u22EE');
     box.append(h('div',{class:'contact'+(S.cur===c.id?' sel':''),onclick:function(){openChat(c.id)}},
       icon,h('span',{class:'nm'},c.name+(c.blocked?' (blocked)':'')),
@@ -1207,7 +1239,7 @@ async function renderPane(){
   var sendBtn=h('button',{class:'btn',onclick:send,disabled:c.blocked?'disabled':null},'Send');
   var head=h('div',{class:'chead'},
     h('button',{class:'btn ghost backm',onclick:function(){S.cur=null;document.getElementById('split').classList.remove('chat-open');renderList();renderPane()}},'\u2190'),
-    c.type==='group'?h('div',{class:'gav'},c.name.slice(0,1).toUpperCase()):avImg(c.name),
+    c.type==='group'?h('div',{class:'gav'},c.name.slice(0,1).toUpperCase()):zoomAv(c.name),
     h('strong',{},c.name),c.type==='group'?h('span',{class:'hint'},(c.members||[]).join(', ')):null,
     c.type==='user'&&!c.blocked?h('span',{class:'callbtns'},
       h('button',{class:'btn ghost',title:'Voice call',onclick:function(){startCall(c,false)}},'\ud83d\udcde'),
