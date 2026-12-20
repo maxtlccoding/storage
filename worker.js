@@ -349,8 +349,15 @@ export default {
 // One Durable Object per user = that user's inbox. Holds undelivered messages
 // and pushes them over a WebSocket the instant they arrive.
 export class Inbox extends DurableObject {
+  // Undelivered items are dropped after 7 days (MSG_TTL_MS can override, for testing).
+  async prune() {
+    const ttl = Number(this.env.MSG_TTL_MS) || 7 * 86400000;
+    const old = await this.ctx.storage.list({ prefix: 'in:', end: 'in:' + String(Date.now() - ttl).padStart(15, '0'), limit: 128 });
+    if (old.size) await this.ctx.storage.delete([...old.keys()]);
+  }
   async fetch(req) {
     const url = new URL(req.url);
+    if (url.pathname !== '/ws' && url.pathname !== '/clear') await this.prune();
     if (url.pathname === '/ws') {
       const pair = new WebSocketPair();
       this.ctx.acceptWebSocket(pair[1]);
@@ -391,6 +398,7 @@ export class Inbox extends DurableObject {
       const u = await getUser(this.env, m.auth.u);
       if (!u || u.p !== m.auth.p || u.u.toLowerCase() !== a.owner) { ws.close(4001, 'auth'); return; }
       ws.serializeAttachment({ owner: a.owner, ok: true });
+      await this.prune();
       const list = await this.ctx.storage.list({ prefix: 'in:', limit: 100 });
       ws.send(JSON.stringify({ items: [...list.values()] }));
     } else if (m.ack && a.ok && Array.isArray(m.ack)) {
@@ -646,7 +654,25 @@ async function pruneGone(){ // wipe local history of people whose accounts were 
     renderList();renderPane();
   }finally{S.pruning=false}
 }
-document.addEventListener('visibilitychange',function(){if(!document.hidden&&S.u)pruneGone().catch(function(){})});
+document.addEventListener('visibilitychange',function(){if(!document.hidden&&S.u){pruneGone().catch(function(){});purgeOld().catch(function(){})}});
+var KEEP_MS=7*86400000; // messages (and their files, calls lines) are kept for 7 days
+async function purgeOld(){
+  if(!S.u||!S.db||S.purging)return;S.purging=true;
+  try{
+    var cut=Date.now()-KEEP_MS;
+    var ids=await new Promise(function(res,rej){
+      var t=S.db.transaction('messages','readonly'),q=t.objectStore('messages').openCursor(),out=[];
+      q.onsuccess=function(){var cur=q.result;if(cur){if(cur.value.ts<cut)out.push(cur.key);cur.continue()}};
+      t.oncomplete=function(){res(out)};t.onerror=function(){rej(t.error)}});
+    if(!ids.length)return;
+    await new Promise(function(res,rej){
+      var t=S.db.transaction('messages','readwrite'),st=t.objectStore('messages');
+      ids.forEach(function(k){st.delete(k)});
+      t.oncomplete=function(){res()};t.onerror=function(){rej(t.error)}});
+    ids.forEach(function(k){if(FURL[k]){URL.revokeObjectURL(FURL[k]);delete FURL[k]}});
+    renderMsgs();
+  }finally{S.purging=false}
+}
 async function loadContacts(){S.contacts=await tx('contacts','readonly',function(s){return s.getAll()})}
 function contactById(id){return S.contacts.find(function(c){return c.id===id})}
 async function upsertContact(c){var ex=contactById(c.id);
@@ -654,13 +680,13 @@ async function upsertContact(c){var ex=contactById(c.id);
   await dbPutContact(c);return c}
 
 /* ---------- session ---------- */
-function logout(){if(S.call)endCall('end',null);pushForget();clearInterval(S.pruneTimer);clearTimeout(S.wsRetry);var w0=S.ws;S.ws=null;if(w0)try{w0.close()}catch(e){}S.u=S.p=null;S.db=null;S.contacts=[];S.cur=null;localStorage.removeItem('sess');clearInterval(S.timer);go('login')}
+function logout(){if(S.call)endCall('end',null);clearInterval(S.purgeTimer);pushForget();clearInterval(S.pruneTimer);clearTimeout(S.wsRetry);var w0=S.ws;S.ws=null;if(w0)try{w0.close()}catch(e){}S.u=S.p=null;S.db=null;S.contacts=[];S.cur=null;localStorage.removeItem('sess');clearInterval(S.timer);go('login')}
 async function startSession(u,p,avatar){
   S.u=u;S.p=p;S.stage={};S.me=avatar||null;
   localStorage.setItem('sess',JSON.stringify({u:u,p:p}));
   document.documentElement.style.setProperty('--accent',localStorage.getItem('accent_'+u.toLowerCase())||'#7c5cff');
   await openDB();await loadContacts();
-  clearInterval(S.timer);S.timer=setInterval(poll,30000);connectWS();poll();pruneGone().catch(function(){});clearInterval(S.pruneTimer);S.pruneTimer=setInterval(function(){pruneGone().catch(function(){})},300000);
+  clearInterval(S.timer);S.timer=setInterval(poll,30000);connectWS();poll();pruneGone().catch(function(){});purgeOld().catch(function(){});clearInterval(S.purgeTimer);S.purgeTimer=setInterval(function(){purgeOld().catch(function(){})},600000);clearInterval(S.pruneTimer);S.pruneTimer=setInterval(function(){pruneGone().catch(function(){})},300000);
   go('home');
 }
 
@@ -973,6 +999,7 @@ views.settings=function(){
   return h('div',{},backBtn(function(){go('home')}),h('div',{class:'page'},h('h2',{},'Settings'),
     h('div',{class:'sec'},h('h3',{},'Theme colour'),color),
     h('div',{class:'sec'},h('h3',{},'Notifications'),nst,h('div',{},nbtn)),
+    h('div',{class:'sec'},h('h3',{},'Privacy'),h('div',{class:'small',style:'color:var(--mute)'},'Messages, files and call history are deleted automatically after 7 days.')),
     h('div',{class:'sec'},h('h3',{},'Change password'),field('New password','password','np'),field('Retype new password','password','np2'),
       h('div',{},h('button',{class:'btn',onclick:chpw},'Change password')),perr),
     h('div',{class:'sec'},h('h3',{},'Account'),
