@@ -17,6 +17,8 @@ async function auth(req, env) {
   const u = await getUser(env, req.headers.get('x-u'));
   return u && u.p === req.headers.get('x-p') ? u : null;
 }
+const MAX_FILE = 10 * 1024 * 1024; // 10 MB per file
+const FILE_TTL = 7 * 86400;        // server keeps a file 7 days; devices keep their own copy
 const rand = () => Math.random().toString(36).slice(2, 10);
 const inbox = (env, lower) => env.INBOX.get(env.INBOX.idFromName(lower));
 const putInbox = (env, lower, item) =>
@@ -91,7 +93,8 @@ async function sendPush(env, lower, data) {
 async function deliver(env, ctx, lower, msg, fromName, groupName) {
   const r = await putInbox(env, lower, msg);
   if (r.headers.get('x-offline') === '1') {
-    const text = msg.text.length > 140 ? msg.text.slice(0, 137) + '...' : msg.text;
+    const raw = msg.text || (msg.file ? '\u{1F4CE} ' + msg.file.name : '');
+    const text = raw.length > 140 ? raw.slice(0, 137) + '...' : raw;
     ctx.waitUntil(sendPush(env, lower, {
       title: groupName || fromName, body: groupName ? fromName + ': ' + text : text,
       tag: groupName ? msg.to : fromName.toLowerCase()
@@ -101,7 +104,7 @@ async function deliver(env, ctx, lower, msg, fromName, groupName) {
 
 async function api(req, env, ctx, url) {
   const p = url.pathname.slice(5);
-  const b = req.method === 'POST' ? await req.json().catch(() => ({})) : {};
+  const b = req.method === 'POST' && p !== 'upload' ? await req.json().catch(() => ({})) : {};
 
   if (p === 'register') {
     if (!NAME_RE.test(b.u || '') || !NAME_RE.test(b.p || '')) return json({ error: 'invalid' }, 400);
@@ -134,6 +137,38 @@ async function api(req, env, ctx, url) {
     case 'password':
       if (!NAME_RE.test(b.np || '')) return json({ error: 'invalid' }, 400);
       me.p = b.np; await saveUser(env, me); return json({ ok: true });
+    case 'upload': {
+      if (req.method !== 'POST') return json({ error: 'method' }, 405);
+      const to = String(url.searchParams.get('to') || '');
+      const name = String(url.searchParams.get('name') || 'file').slice(0, 100);
+      const type = String(url.searchParams.get('type') || 'application/octet-stream').slice(0, 100);
+      if (to.startsWith('g:')) {
+        const g = JSON.parse((await env.DB.get('group:' + to)) || 'null');
+        if (!g || !g.members.some(m => m.toLowerCase() === lower)) return json({ error: 'no such group' }, 404);
+      } else if (!(await getUser(env, to))) return json({ error: 'no such user' }, 404);
+      if (Number(req.headers.get('content-length') || 0) > MAX_FILE) return json({ error: 'File is too large (max 10 MB).' }, 413);
+      const buf = await req.arrayBuffer();
+      if (!buf.byteLength) return json({ error: 'empty file' }, 400);
+      if (buf.byteLength > MAX_FILE) return json({ error: 'File is too large (max 10 MB).' }, 413);
+      const id = rand() + rand() + rand();
+      await env.DB.put('file:' + id, buf, { expirationTtl: FILE_TTL, metadata: { n: name, t: type, f: me.u, to } });
+      return json({ file: { id, name, type, size: buf.byteLength } });
+    }
+    case 'file': { // download: only the sender and the recipient(s)
+      const id = String(url.searchParams.get('id') || '');
+      if (!/^[a-z0-9]{10,40}$/.test(id)) return json({ error: 'not found' }, 404);
+      const f = await env.DB.getWithMetadata('file:' + id, { type: 'arrayBuffer' });
+      if (!f.value) return json({ error: 'gone' }, 404);
+      const meta = f.metadata || {};
+      let ok = String(meta.f || '').toLowerCase() === lower;
+      if (!ok && String(meta.to || '').startsWith('g:')) {
+        const g = JSON.parse((await env.DB.get('group:' + meta.to)) || 'null');
+        ok = !!g && g.members.some(m => m.toLowerCase() === lower);
+      } else if (!ok) ok = String(meta.to || '').toLowerCase() === lower;
+      if (!ok) return json({ error: 'not found' }, 404);
+      // Always octet-stream + nosniff: a shared file must never be rendered as a page on our origin.
+      return new Response(f.value, { headers: { 'content-type': 'application/octet-stream', 'x-content-type-options': 'nosniff', 'cache-control': 'private, no-store' } });
+    }
     case 'pushsub': {
       const s = b.sub;
       if (!s || typeof s.endpoint !== 'string' || !s.endpoint.startsWith('https://') || !s.keys || typeof s.keys.p256dh !== 'string' || typeof s.keys.auth !== 'string') return json({ error: 'bad subscription' }, 400);
@@ -150,6 +185,14 @@ async function api(req, env, ctx, url) {
     case 'delete': {
       await env.DB.delete('user:' + lower);
       await env.DB.delete('push:' + lower);
+      { // remove files this user uploaded
+        let cursor;
+        do {
+          const l = await env.DB.list({ prefix: 'file:', cursor });
+          for (const k of l.keys) if (k.metadata && String(k.metadata.f || '').toLowerCase() === lower) await env.DB.delete(k.name);
+          cursor = l.list_complete ? null : l.cursor;
+        } while (cursor);
+      }
       await inbox(env, lower).fetch('http://do/clear', { method: 'POST' });
       return json({ ok: true });
     }
@@ -181,8 +224,21 @@ async function api(req, env, ctx, url) {
     case 'send': {
       const text = String(b.text || '').trim().slice(0, 2000);
       const to = String(b.to || '');
-      if (!text) return json({ error: 'empty' }, 400);
+      let file = null;
+      if (b.file) {
+        const fid = String(b.file.id || '');
+        if (!/^[a-z0-9]{10,40}$/.test(fid)) return json({ error: 'bad file' }, 400);
+        const m = await env.DB.getWithMetadata('file:' + fid, { type: 'stream' });
+        if (!m.value) return json({ error: 'file expired' }, 400);
+        m.value.cancel().catch(() => {});
+        const meta = m.metadata || {};
+        if (String(meta.f || '').toLowerCase() !== lower) return json({ error: 'bad file' }, 400);
+        if (String(meta.to || '').toLowerCase() !== to.toLowerCase()) return json({ error: 'bad file' }, 400);
+        file = { id: fid, name: String(meta.n || 'file'), type: String(meta.t || 'application/octet-stream'), size: Math.max(0, Number(b.file.size) || 0) };
+      }
+      if (!text && !file) return json({ error: 'empty' }, 400);
       const msg = { t: 'msg', id: Date.now() + '-' + rand(), from: me.u, to, text, ts: Date.now() };
+      if (file) msg.file = file;
       if (to.startsWith('g:')) {
         const g = JSON.parse((await env.DB.get('group:' + to)) || 'null');
         if (!g || !g.members.some(m => m.toLowerCase() === lower)) return json({ error: 'no such group' }, 404);
@@ -388,6 +444,15 @@ button{font:inherit;cursor:pointer}
 .bubble{max-width:70%;padding:8px 12px;border-radius:14px;background:var(--panel2);word-wrap:break-word;white-space:pre-wrap}
 .mrow.mine .bubble{background:var(--accent);color:#fff}
 .bubble .who{font-size:12px;color:var(--mute);margin-bottom:2px}
+.fimg{display:block;max-width:100%;max-height:260px;border-radius:8px;margin:2px 0 4px;cursor:pointer}
+.fvid{display:block;max-width:100%;max-height:260px;border-radius:8px;margin:2px 0 4px}
+.faud{display:block;max-width:100%;margin:2px 0 4px}
+.fcard{display:flex;align-items:center;gap:10px;margin:2px 0 4px}
+.fcard .fi{font-size:26px}
+.fcard .fn{font-weight:600;word-break:break-all}
+.fcard .fs{font-size:12px;opacity:.7}
+.fcard .fa{margin-left:auto;background:#0003;color:inherit;border:0;border-radius:8px;padding:6px 12px}
+.attach{background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:0 12px;font-size:18px}
 .bubble .tm{font-size:11px;opacity:.6;margin-top:3px;text-align:right}
 .compose{display:flex;gap:8px;padding:12px;border-top:1px solid var(--line);background:var(--panel)}
 .page{max-width:640px;margin:0 auto;padding:70px 20px 30px}
@@ -476,21 +541,38 @@ function dbDelChat(id){return new Promise(function(res,rej){
   var st=t.objectStore('messages'),rq=st.index('chat').getAllKeys(id);
   rq.onsuccess=function(){rq.result.forEach(function(k){st.delete(k)})};
   t.oncomplete=function(){res()};t.onerror=function(){rej(t.error)};});}
-async function pruneGone(){ // remove people whose accounts were deleted
-  if(!S.u||!S.db)return;
-  var users=S.contacts.filter(function(c){return c.type==='user'});
-  if(!users.length)return;
-  var r=await api('exists?u='+encodeURIComponent(users.map(function(c){return c.name}).join(',')));
-  if(!r.ok||!r.gone||!r.gone.length)return;
-  var gone=r.gone.map(function(n){return n.toLowerCase()});
-  for(var i=0;i<users.length;i++){
-    if(gone.indexOf(users[i].name.toLowerCase())<0)continue;
-    await dbDelChat(users[i].id);
-    S.contacts=S.contacts.filter(function(c){return c.id!==users[i].id});
-    if(S.cur===users[i].id){S.cur=null;var sp=document.getElementById('split');if(sp)sp.classList.remove('chat-open')}
-  }
-  renderList();renderPane();
+async function pruneGone(){ // wipe local history of people whose accounts were deleted
+  if(!S.u||!S.db||S.pruning)return;S.pruning=true;
+  try{
+    var names={};
+    S.contacts.forEach(function(c){if(c.type==='user')names[c.name.toLowerCase()]=c.name});
+    var all=await tx('messages','readonly',function(s){return s.getAll()});
+    all.forEach(function(m){if(m.from&&m.from.toLowerCase()!==S.u.toLowerCase())names[m.from.toLowerCase()]=m.from});
+    var list=Object.keys(names).map(function(k){return names[k]});
+    var gone={};
+    for(var i=0;i<list.length;i+=100){ // the server checks at most 100 names a call
+      var r=await api('exists?u='+encodeURIComponent(list.slice(i,i+100).join(',')));
+      if(!r.ok)return;(r.gone||[]).forEach(function(n){gone[n.toLowerCase()]=1});
+    }
+    if(!Object.keys(gone).length)return;
+    // 1:1 chats with them: remove the contact and every message
+    var dms=S.contacts.filter(function(c){return c.type==='user'&&gone[c.name.toLowerCase()]});
+    for(var j=0;j<dms.length;j++){
+      await dbDelChat(dms[j].id);
+      S.contacts=S.contacts.filter(function(c){return c.id!==dms[j].id});
+      if(S.cur===dms[j].id){S.cur=null;var sp=document.getElementById('split');if(sp)sp.classList.remove('chat-open')}
+    }
+    // their messages inside group chats
+    var rest=all.filter(function(m){return m.from&&gone[m.from.toLowerCase()]&&!dms.some(function(d){return d.id===m.chat})});
+    if(rest.length)await new Promise(function(res,rej){
+      var t=S.db.transaction('messages','readwrite'),st=t.objectStore('messages');
+      rest.forEach(function(m){st.delete(m.mid)});
+      t.oncomplete=function(){res()};t.onerror=function(){rej(t.error)};});
+    rest.forEach(function(m){if(FURL[m.mid]){URL.revokeObjectURL(FURL[m.mid]);delete FURL[m.mid]}});
+    renderList();renderPane();
+  }finally{S.pruning=false}
 }
+document.addEventListener('visibilitychange',function(){if(!document.hidden&&S.u)pruneGone().catch(function(){})});
 async function loadContacts(){S.contacts=await tx('contacts','readonly',function(s){return s.getAll()})}
 function contactById(id){return S.contacts.find(function(c){return c.id===id})}
 async function upsertContact(c){var ex=contactById(c.id);
@@ -543,7 +625,8 @@ function pushForget(){ // on log out: stop this device getting the account's pus
 function localNotify(m,c){ // tab open but hidden: the socket is live so the server sends no push
   if(!document.hidden||!pushSupported()||Notification.permission!=='granted'||!SWREG)return;
   var group=c&&c.type==='group';
-  SWREG.showNotification(group?c.name:m.from,{body:group?m.from+': '+m.text:m.text,tag:m.chat,renotify:true,icon:'/icon.svg'}).catch(function(){});
+  var tx=m.text||(m.file?'\ud83d\udcce '+m.file.name:'');
+  SWREG.showNotification(group?c.name:m.from,{body:group?m.from+': '+tx:tx,tag:m.chat,renotify:true,icon:'/icon.svg'}).catch(function(){});
 }
 
 /* ---------- navigation ---------- */
@@ -729,10 +812,37 @@ async function openChat(id){
   var sp=document.getElementById('split');if(sp)sp.classList.add('chat-open');
   renderList();renderPane();
 }
+var FURL={};
+function fmtSize(n){return n<1024?n+' B':n<1048576?(n/1024).toFixed(0)+' KB':(n/1048576).toFixed(1)+' MB'}
+function fileUrl(m){return FURL[m.mid]||(FURL[m.mid]=URL.createObjectURL(m.blob))}
+async function fetchFile(file){ // returns a Blob, or null if the server no longer has it
+  var r=await fetch('/api/file?id='+encodeURIComponent(file.id),{headers:{'x-u':S.u,'x-p':S.p}});
+  if(r.status===404)return null;if(!r.ok)throw new Error('download');
+  return new Blob([await r.arrayBuffer()],{type:file.type||'application/octet-stream'});
+}
+// Files are only ever shown inline (img/video/audio) or saved via <a download>.
+// They are never navigated to, so a malicious HTML/SVG file can't run on this site.
+function fileEl(m){
+  var f=m.file,t=f.type||'';
+  if(!m.blob){
+    var st=h('div',{class:'fs'},m.gone?'File expired on the server':fmtSize(f.size||0));
+    var btn=m.gone?null:h('button',{class:'fa',onclick:async function(){
+      btn.disabled=true;btn.textContent='...';
+      try{var b=await fetchFile(f);if(!b){m.gone=true;await dbPutMsg(m);renderPane();return}
+        m.blob=b;await dbPutMsg(m);renderPane()}catch(e){btn.disabled=false;btn.textContent='Retry';toast('Download failed')}}},'Download');
+    return h('div',{class:'fcard'},h('div',{class:'fi'},'\ud83d\udcce'),h('div',{},h('div',{class:'fn'},f.name),st),btn);
+  }
+  var u=fileUrl(m);
+  if(/^image\//.test(t))return h('a',{href:u,download:f.name,title:'Save '+f.name},h('img',{class:'fimg',src:u,alt:f.name}));
+  if(/^video\//.test(t))return h('video',{class:'fvid',src:u,controls:'controls',preload:'metadata'});
+  if(/^audio\//.test(t))return h('audio',{class:'faud',src:u,controls:'controls',preload:'metadata'});
+  return h('div',{class:'fcard'},h('div',{class:'fi'},'\ud83d\udcc4'),h('div',{},h('div',{class:'fn'},f.name),h('div',{class:'fs'},fmtSize(f.size||m.blob.size))),
+    h('a',{class:'fa',href:u,download:f.name},'Save'));
+}
 function bubble(m,c){
   var mine=m.from.toLowerCase()===S.u.toLowerCase(),d=new Date(m.ts);
   return h('div',{class:'mrow '+(mine?'mine':'')},h('div',{class:'bubble'},
-    c.type==='group'&&!mine?h('div',{class:'who'},m.from):null,m.text,
+    c.type==='group'&&!mine?h('div',{class:'who'},m.from):null,m.file?fileEl(m):null,m.text||null,
     h('div',{class:'tm'},d.getHours()+':'+String(d.getMinutes()).padStart(2,'0'))));
 }
 async function renderPane(){
@@ -751,11 +861,33 @@ async function renderPane(){
     msgs.append(bubble(m,c));msgs.scrollTop=msgs.scrollHeight;
   }
   inp.onkeydown=function(e){if(e.key==='Enter')send()};
+  var pick=h('input',{type:'file',multiple:'multiple',style:'display:none'});
+  async function sendFile(f){
+    if(f.size>10*1048576){toast(f.name+' is larger than 10 MB');return}
+    if(!f.size){toast(f.name+' is empty');return}
+    var to=c.type==='group'?c.id:c.name;
+    toast('Sending '+f.name+'...',60000);
+    var cap=inp.value.trim();inp.value='';
+    try{
+      var up=await fetch('/api/upload?to='+encodeURIComponent(to)+'&name='+encodeURIComponent(f.name)+'&type='+encodeURIComponent(f.type||'application/octet-stream'),
+        {method:'POST',headers:{'x-u':S.u,'x-p':S.p},body:f});
+      var uj=await up.json().catch(function(){return {}});
+      if(!up.ok){document.querySelectorAll('.toast').forEach(function(x){x.remove()});toast(uj.error||'Upload failed',3500);inp.value=cap;return}
+      var r=await api('send',{to:to,text:cap,file:uj.file});
+      document.querySelectorAll('.toast').forEach(function(x){x.remove()});
+      if(!r.ok){toast(r.error||'Send failed',3500);inp.value=cap;return}
+      var m={mid:r.msg.id,chat:c.id,from:S.u,text:cap,ts:r.msg.ts,file:uj.file,blob:f.slice(0,f.size,uj.file.type)};
+      await dbPutMsg(m);c.last=m.ts;dbPutContact(c);renderList();
+      msgs.append(bubble(m,c));msgs.scrollTop=msgs.scrollHeight;
+    }catch(e){document.querySelectorAll('.toast').forEach(function(x){x.remove()});toast('Could not send file',3500);inp.value=cap}
+  }
+  pick.onchange=async function(){var fs=Array.from(pick.files);pick.value='';for(var i=0;i<fs.length;i++)await sendFile(fs[i])};
+  var attach=h('button',{class:'attach',title:'Attach a file',disabled:c.blocked?'disabled':null,onclick:function(){pick.click()}},'\ud83d\udcce');
   var head=h('div',{class:'chead'},
     h('button',{class:'btn ghost backm',onclick:function(){S.cur=null;document.getElementById('split').classList.remove('chat-open');renderList();renderPane()}},'\u2190'),
     c.type==='group'?h('div',{class:'gav'},c.name.slice(0,1).toUpperCase()):avImg(c.name),
     h('strong',{},c.name),c.type==='group'?h('span',{class:'hint'},(c.members||[]).join(', ')):null);
-  pane.append(head,msgs,h('div',{class:'compose'},inp,h('button',{class:'btn',onclick:send,disabled:c.blocked?'disabled':null},'Send')));
+  pane.append(head,msgs,h('div',{class:'compose'},attach,pick,inp,h('button',{class:'btn',onclick:send,disabled:c.blocked?'disabled':null},'Send')));
   (await dbChat(c.id)).forEach(function(m){msgs.append(bubble(m,c))});
   msgs.scrollTop=msgs.scrollHeight;
 }
@@ -813,6 +945,9 @@ async function handle(it){
   if(c.blocked)return null;
   if(await dbGetMsg(it.id))return null;
   var m={mid:it.id,chat:id,from:it.from,text:it.text,ts:it.ts};
+  if(it.file){m.file=it.file;
+    try{var fb=await fetchFile(it.file);if(fb)m.blob=fb;else m.gone=true}catch(e){} // network error: the Download button retries
+  }
   await dbPutMsg(m);
   c.last=it.ts;if(S.cur!==id||document.hidden)c.unread=(c.unread||0)+1;
   await dbPutContact(c);return m;
@@ -852,6 +987,10 @@ async function poll(){ // safety net in case the socket is down
   if(s&&s.u&&s.p){
     var r=await fetch('/api/me',{headers:{'x-u':s.u,'x-p':s.p}}).then(function(x){return x.json().then(function(j){j.ok=x.ok;return j})}).catch(function(){return {}});
     if(r.ok){startSession(r.u,s.p,r.avatar);return}
+    if(r.error==='auth'){ // wrong credentials, or the account was deleted on another device?
+      var pr=await fetch('/api/profile?u='+encodeURIComponent(s.u)).catch(function(){return null});
+      if(pr&&pr.status===404){indexedDB.deleteDatabase('chat_'+s.u.toLowerCase());localStorage.removeItem('accent_'+s.u.toLowerCase());localStorage.removeItem('sess')}
+    }
   }
   go('login');
 })();
